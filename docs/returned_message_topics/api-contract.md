@@ -128,18 +128,18 @@ Path의 execution ID는 tenant scope 안에서만 조회한다. 다른 tenant의
       {
         "topic": "운영 점검",
         "summary": "운영 점검 관련 요청입니다.",
-        "source_message_refs": ["message-1"]
-      }
-    ],
-    "message_assessments": [
-      {
-        "message_ref": "message-1",
-        "priority": "NORMAL",
-        "priority_reason": "일반 업무",
-        "reply_required": false,
-        "reply_reason": "명시적인 회신 요청 없음",
-        "action_required": true,
-        "action_reason": "확인 작업 요청"
+        "messages": [
+          {
+            "message_ref": "message-1",
+            "subject": "운영 점검 확인 요청",
+            "priority": "NORMAL",
+            "priority_reason": "일반 업무",
+            "reply_required": false,
+            "reply_reason": "명시적인 회신 요청 없음",
+            "action_required": true,
+            "action_reason": "확인 작업 요청"
+          }
+        ]
       }
     ],
     "generated_at": "2026-11-17T01:30:00Z"
@@ -203,18 +203,18 @@ AI Orchestrator API는 현재 Java REST naming에 맞춰 lowerCamelCase를 사�
       {
         "topic": "운영 점검",
         "summary": "운영 점검 관련 요청입니다.",
-        "sourceMessageRefs": ["message-1"]
-      }
-    ],
-    "messageAssessments": [
-      {
-        "messageRef": "message-1",
-        "priority": "NORMAL",
-        "priorityReason": "일반 업무",
-        "replyRequired": false,
-        "replyReason": "명시적인 회신 요청 없음",
-        "actionRequired": true,
-        "actionReason": "확인 작업 요청"
+        "messages": [
+          {
+            "messageRef": "message-1",
+            "subject": "운영 점검 확인 요청",
+            "priority": "NORMAL",
+            "priorityReason": "일반 업무",
+            "replyRequired": false,
+            "replyReason": "명시적인 회신 요청 없음",
+            "actionRequired": true,
+            "actionReason": "확인 작업 요청"
+          }
+        ]
       }
     ],
     "generatedAt": "2026-11-17T01:30:00Z"
@@ -223,6 +223,20 @@ AI Orchestrator API는 현재 Java REST naming에 맞춰 lowerCamelCase를 사�
 ```
 
 Callback 결과가 durable하게 반영됐거나 같은 `eventId` 또는 execution terminal result가 이미 반영된 경우 Orchestrator는 2xx acknowledgement를 반환한다. Timeout, connection failure와 retryable 5xx에서는 Omni AI callback worker가 같은 event ID로 재전송한다.
+
+조회 응답의 `topics[].messages[].subject`와 콜백의 `topics[].messages[].subject`는
+`message_ref`에 대응하는 입력 쪽지의 제목을 그대로 반환한다. 입력 제목이 생략되거나
+null이면 null을 반환한다. LLM은 subject를 생성하지 않으며 분석 서버가 원본 제목을 결합한다.
+
+## Orchestrator projection and persistence
+
+AI 결과는 모든 판단 reason을 포함한다. 클라이언트에는 reason을 제외한
+`topics[].messages[]`를 전달한다. 별도 테이블 저장 조건은
+`priority != UNKNOWN || replyRequired || actionRequired`다.
+`UNKNOWN` 우선순위의 priority_reason, false 회신 판단의 reply_reason,
+false 처리 판단의 action_reason은 각각 null로 저장한다.
+상태 전이와 별도 테이블 INSERT를 한 트랜잭션으로 처리한다.
+상세 규칙과 배포 시 DDL 적용 사항은 [README](README.md)를 따른다.
 
 ## Callback and polling convergence
 

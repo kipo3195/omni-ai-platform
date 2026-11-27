@@ -71,20 +71,7 @@ class ReturnedMessagePriority(str, Enum):
     UNKNOWN = "UNKNOWN"
 
 
-class ReturnedMessageTopic(ContractModel):
-    topic: str = Field(min_length=1)
-    summary: str = Field(min_length=1)
-    source_message_refs: list[str] = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def validate_source_message_refs(self) -> "ReturnedMessageTopic":
-        unique_refs = set(self.source_message_refs)
-        if len(unique_refs) != len(self.source_message_refs):
-            raise ValueError("source_message_refs values must be unique")
-        return self
-
-
-class ReturnedMessageAssessment(ContractModel):
+class ReturnedMessageAnalysisAssessment(ContractModel):
     message_ref: str = Field(min_length=1)
     priority: ReturnedMessagePriority
     priority_reason: str = Field(min_length=1, max_length=50)
@@ -94,14 +81,28 @@ class ReturnedMessageAssessment(ContractModel):
     action_reason: str = Field(min_length=1, max_length=50)
 
 
+class ReturnedMessageAssessment(ReturnedMessageAnalysisAssessment):
+    subject: str | None = None
+
+
+class ReturnedMessageAnalysisTopic(ContractModel):
+    topic: str = Field(min_length=1)
+    summary: str = Field(min_length=1)
+    messages: list[ReturnedMessageAnalysisAssessment] = Field(min_length=1)
+
+
+class ReturnedMessageTopic(ContractModel):
+    topic: str = Field(min_length=1)
+    summary: str = Field(min_length=1)
+    messages: list[ReturnedMessageAssessment] = Field(min_length=1)
+
+
 class ReturnedMessageTopicsAnalysis(ContractModel):
-    topics: list[ReturnedMessageTopic] = Field(min_length=1)
-    message_assessments: list[ReturnedMessageAssessment] = Field(min_length=1)
+    topics: list[ReturnedMessageAnalysisTopic] = Field(min_length=1)
 
 
 class ReturnedMessageTopicsResult(ContractModel):
     topics: list[ReturnedMessageTopic] = Field(min_length=1)
-    message_assessments: list[ReturnedMessageAssessment] = Field(min_length=1)
     generated_at: datetime
 
 

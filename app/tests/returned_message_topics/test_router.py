@@ -63,18 +63,18 @@ class FakeReturnedMessageTopicsHandler:
                 ReturnedMessageTopic(
                     topic="업무 보고",
                     summary="업무 보고 관련 쪽지입니다.",
-                    source_message_refs=["MSG_KEY_1"],
-                )
-            ],
-            message_assessments=[
-                ReturnedMessageAssessment(
-                    message_ref="MSG_KEY_1",
-                    priority="UNKNOWN",
-                    priority_reason="제목만으로 우선순위를 판단하기 어렵습니다.",
-                    reply_required=False,
-                    reply_reason="명시적인 답변 요청이 없습니다.",
-                    action_required=False,
-                    action_reason="명시적인 후속 조치 요청이 없습니다.",
+                    messages=[
+                        ReturnedMessageAssessment(
+                            message_ref="MSG_KEY_1",
+                            subject=task_input.selected_items[0].subject,
+                            priority="UNKNOWN",
+                            priority_reason="제목만으로 우선순위를 판단하기 어렵습니다.",
+                            reply_required=False,
+                            reply_reason="명시적인 답변 요청이 없습니다.",
+                            action_required=False,
+                            action_reason="명시적인 후속 조치 요청이 없습니다.",
+                        )
+                    ],
                 )
             ],
             generated_at=datetime(2026, 11, 2, tzinfo=timezone.utc),
@@ -171,12 +171,13 @@ def test_generate_returned_message_topics_accepts_and_completes_async(
         {
             "topic": "업무 보고",
             "summary": "업무 보고 관련 쪽지입니다.",
-            "source_message_refs": ["MSG_KEY_1"],
+            "messages": body["result"]["topics"][0]["messages"],
         }
     ]
-    assert body["result"]["message_assessments"] == [
+    assert body["result"]["topics"][0]["messages"] == [
         {
             "message_ref": "MSG_KEY_1",
+            "subject": "업무 보고",
             "priority": "UNKNOWN",
             "priority_reason": "제목만으로 우선순위를 판단하기 어렵습니다.",
             "reply_required": False,
@@ -516,9 +517,10 @@ def test_callback_outbox_retries_same_event_until_accepted(repository_factory):
     assert first["body"]["taskType"] == "RETURNED_MESSAGE_TOPICS"
     assert first["body"]["contractVersion"] == 2
     assert first["body"]["status"] == "SUCCEEDED"
-    assert first["body"]["result"]["messageAssessments"][0][
+    assert first["body"]["result"]["topics"][0]["messages"][0][
         "messageRef"
     ] == "MSG_KEY_1"
+    assert first["body"]["result"]["topics"][0]["messages"][0]["subject"] == "업무 보고"
 
 
 def test_callback_outbox_moves_to_dead_letter_after_retry_budget(

@@ -3,6 +3,8 @@ from time import monotonic
 
 from app.features.returned_message_topics.ports import ReturnedMessageTopicsRunner
 from app.features.returned_message_topics.returned_message_topics_schemas import (
+    ReturnedMessageAssessment,
+    ReturnedMessageTopic,
     ReturnedMessageTopicsAnalysis,
     ReturnedMessageTopicsInput,
     ReturnedMessageTopicsResult,
@@ -51,9 +53,24 @@ class ReturnedMessageTopicsHandler:
         analysis = ReturnedMessageTopicsAnalysis.model_validate(
             graph_result.get("analysis_result")
         )
+        subjects_by_ref = {
+            item.source_item_key: item.subject for item in task_input.selected_items
+        }
 
         return ReturnedMessageTopicsResult(
-            topics=analysis.topics,
-            message_assessments=analysis.message_assessments,
+            topics=[
+                ReturnedMessageTopic(
+                    topic=topic.topic,
+                    summary=topic.summary,
+                    messages=[
+                        ReturnedMessageAssessment(
+                            **message.model_dump(),
+                            subject=subjects_by_ref[message.message_ref],
+                        )
+                        for message in topic.messages
+                    ],
+                )
+                for topic in analysis.topics
+            ],
             generated_at=datetime.now(timezone.utc),
         )

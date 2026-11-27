@@ -141,24 +141,13 @@ def _validate_source_references(
     analysis: ReturnedMessageTopicsAnalysis,
     expected_refs: set[str],
 ) -> None:
-    topic_refs = [
-        ref
-        for topic in analysis.topics
-        for ref in topic.source_message_refs
-    ]
-    assessment_refs = [
-        assessment.message_ref
-        for assessment in analysis.message_assessments
-    ]
-
     _validate_exact_refs(
-        field_name="topics.source_message_refs",
-        actual_refs=topic_refs,
-        expected_refs=expected_refs,
-    )
-    _validate_exact_refs(
-        field_name="message_assessments.message_ref",
-        actual_refs=assessment_refs,
+        field_name="topics.messages.message_ref",
+        actual_refs=[
+            message.message_ref
+            for topic in analysis.topics
+            for message in topic.messages
+        ],
         expected_refs=expected_refs,
     )
 

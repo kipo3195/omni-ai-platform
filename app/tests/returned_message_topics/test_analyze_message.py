@@ -63,28 +63,27 @@ def valid_analysis() -> dict:
             {
                 "topic": "배포 일정",
                 "summary": "배포 일정 확인과 회신이 필요합니다.",
-                "source_message_refs": ["message-1", "message-2"],
+                "messages": [
+                    {
+                        "message_ref": "message-1",
+                        "priority": "NORMAL",
+                        "priority_reason": "일반적인 배포 일정 회신 요청입니다.",
+                        "reply_required": True,
+                        "reply_reason": "회신 요청이 명시되어 있습니다.",
+                        "action_required": False,
+                        "action_reason": "명시적인 작업 요청이 없습니다.",
+                    },
+                    {
+                        "message_ref": "message-2",
+                        "priority": "NORMAL",
+                        "priority_reason": "일반적인 배포 일정 확인 요청입니다.",
+                        "reply_required": False,
+                        "reply_reason": "명시적인 회신 요청이 없습니다.",
+                        "action_required": True,
+                        "action_reason": "배포 일정 확인을 요청했습니다.",
+                    },
+                ],
             }
-        ],
-        "message_assessments": [
-            {
-                "message_ref": "message-1",
-                "priority": "NORMAL",
-                "priority_reason": "일반적인 배포 일정 회신 요청입니다.",
-                "reply_required": True,
-                "reply_reason": "회신 요청이 명시되어 있습니다.",
-                "action_required": False,
-                "action_reason": "명시적인 작업 요청이 없습니다.",
-            },
-            {
-                "message_ref": "message-2",
-                "priority": "NORMAL",
-                "priority_reason": "일반적인 배포 일정 확인 요청입니다.",
-                "reply_required": False,
-                "reply_reason": "명시적인 회신 요청이 없습니다.",
-                "action_required": True,
-                "action_reason": "배포 일정 확인을 요청했습니다.",
-            },
         ],
     }
 
@@ -100,6 +99,10 @@ def test_analyze_message_calls_llm_once_with_strict_structured_output():
     assert request.max_tokens == 8000
     assert request.response_format["type"] == "json_schema"
     assert request.response_format["json_schema"]["strict"] is True
+    assessment_schema = request.response_format["json_schema"]["schema"]["$defs"][
+        "ReturnedMessageAnalysisAssessment"
+    ]
+    assert "subject" not in assessment_schema["properties"]
     assert (
         request.response_format["json_schema"]["name"]
         == "returned_message_topics_analysis_v2"
@@ -118,12 +121,12 @@ def test_analyze_message_calls_llm_once_with_strict_structured_output():
         },
     ]
     assert result["analysis_result"].topics[0].topic == "배포 일정"
-    assert result["analysis_result"].message_assessments[0].priority == "NORMAL"
+    assert result["analysis_result"].topics[0].messages[0].priority == "NORMAL"
 
 
 def test_analyze_message_rejects_unknown_source_reference():
     response = valid_analysis()
-    response["topics"][0]["source_message_refs"] = ["message-1", "unknown"]
+    response["topics"][0]["messages"][1]["message_ref"] = "unknown"
     llm_client = FakeLlmClient(response)
     with pytest.raises(ValueError, match="contains unknown message references"):
         asyncio.run(create_analyze_message_node(llm_client)(make_state()))
@@ -131,7 +134,7 @@ def test_analyze_message_rejects_unknown_source_reference():
 
 def test_analyze_message_rejects_missing_source_reference():
     response = valid_analysis()
-    response["topics"][0]["source_message_refs"] = ["message-1"]
+    response["topics"][0]["messages"] = response["topics"][0]["messages"][:1]
     llm_client = FakeLlmClient(response)
     with pytest.raises(ValueError, match="is missing message references"):
         asyncio.run(create_analyze_message_node(llm_client)(make_state()))
@@ -143,7 +146,7 @@ def test_analyze_message_rejects_duplicate_topic_reference():
         {
             "topic": "다른 토픽",
             "summary": "중복 검증을 위한 토픽입니다.",
-            "source_message_refs": ["message-1"],
+            "messages": [response["topics"][0]["messages"][0]],
         }
     )
     llm_client = FakeLlmClient(response)
@@ -151,28 +154,18 @@ def test_analyze_message_rejects_duplicate_topic_reference():
         asyncio.run(create_analyze_message_node(llm_client)(make_state()))
 
 
-def test_analyze_message_rejects_unknown_assessment_reference():
+def test_analyze_message_rejects_duplicate_reference_within_topic():
     response = valid_analysis()
-    response["message_assessments"][1]["message_ref"] = "unknown"
-    llm_client = FakeLlmClient(response)
-    with pytest.raises(ValueError, match="contains unknown message references"):
-        asyncio.run(create_analyze_message_node(llm_client)(make_state()))
-
-
-def test_analyze_message_rejects_missing_assessment_reference():
-    response = valid_analysis()
-    response["message_assessments"] = response["message_assessments"][:1]
-    llm_client = FakeLlmClient(response)
-    with pytest.raises(ValueError, match="is missing message references"):
-        asyncio.run(create_analyze_message_node(llm_client)(make_state()))
-
-
-def test_analyze_message_rejects_duplicate_assessment_reference():
-    response = valid_analysis()
-    response["message_assessments"][1]["message_ref"] = "message-1"
-    llm_client = FakeLlmClient(response)
+    response["topics"][0]["messages"][1]["message_ref"] = "message-1"
     with pytest.raises(ValueError, match="contains duplicate message references"):
-        asyncio.run(create_analyze_message_node(llm_client)(make_state()))
+        asyncio.run(create_analyze_message_node(FakeLlmClient(response))(make_state()))
+
+
+def test_analysis_rejects_subject_generated_by_llm():
+    response = valid_analysis()
+    response["topics"][0]["messages"][0]["subject"] = "임의로 생성한 제목"
+    with pytest.raises(ValidationError):
+        asyncio.run(create_analyze_message_node(FakeLlmClient(response))(make_state()))
 
 
 def test_assessment_rejects_reason_longer_than_50_characters():
@@ -188,13 +181,6 @@ def test_assessment_rejects_reason_longer_than_50_characters():
         )
 
 
-def test_topic_rejects_duplicate_source_references():
-    with pytest.raises(
-        ValidationError,
-        match="source_message_refs values must be unique",
-    ):
-        ReturnedMessageTopic(
-            topic="배포 일정",
-            summary="배포 일정 확인이 필요합니다.",
-            source_message_refs=["message-1", "message-1"],
-        )
+def test_topic_rejects_empty_messages():
+    with pytest.raises(ValidationError):
+        ReturnedMessageTopic(topic="배포 일정", summary="일정 확인 요청", messages=[])

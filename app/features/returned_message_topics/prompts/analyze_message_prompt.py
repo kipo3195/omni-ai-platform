@@ -205,7 +205,7 @@ Do not assign URGENT solely because the word
 Analyze reply_required and action_required
 for each message before grouping.
 
-For message_assessments:
+For each topic's messages:
 - Create exactly one assessment for every supplied message.
 - Use the original source_message_ref as message_ref.
 - Determine priority, reply requirement, and action requirement
@@ -217,7 +217,9 @@ For topics:
   requests and information accurately.
 - Do not imply that every message in a group
   requires the same action.
-- Include only topic, summary, and source_message_refs.
+- Include only topic, summary, and messages.
+- Put each message assessment inside its assigned topic's messages array.
+- Do not return subject; the server attaches the original input subject.
 
 
 ## 9. Output requirements
@@ -225,9 +227,7 @@ For topics:
 - Return only valid JSON.
 - Follow the supplied JSON Schema exactly.
 - Every supplied source_message_ref must occur exactly once
-  across topics.source_message_refs.
-- Every supplied source_message_ref must also occur exactly once
-  as message_assessments.message_ref.
+  as topics[].messages[].message_ref.
 - Preserve all message references without modification.
 - All reason fields must be in Korean,
   with a maximum of 50 characters.

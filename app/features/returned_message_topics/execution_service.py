@@ -329,21 +329,21 @@ def _success_callback(
                 {
                     "topic": topic.topic,
                     "summary": topic.summary,
-                    "sourceMessageRefs": topic.source_message_refs,
+                    "messages": [
+                        {
+                            "messageRef": message.message_ref,
+                            "subject": message.subject,
+                            "priority": message.priority.value,
+                            "priorityReason": message.priority_reason,
+                            "replyRequired": message.reply_required,
+                            "replyReason": message.reply_reason,
+                            "actionRequired": message.action_required,
+                            "actionReason": message.action_reason,
+                        }
+                        for message in topic.messages
+                    ],
                 }
                 for topic in result.topics
-            ],
-            "messageAssessments": [
-                {
-                    "messageRef": assessment.message_ref,
-                    "priority": assessment.priority.value,
-                    "priorityReason": assessment.priority_reason,
-                    "replyRequired": assessment.reply_required,
-                    "replyReason": assessment.reply_reason,
-                    "actionRequired": assessment.action_required,
-                    "actionReason": assessment.action_reason,
-                }
-                for assessment in result.message_assessments
             ],
             "generatedAt": result.generated_at.isoformat().replace(
                 "+00:00",

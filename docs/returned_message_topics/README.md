@@ -17,9 +17,11 @@
 `contract_version: 2`는 v1과 호환되지 않는 변경입니다. Endpoint URL의
 `/ai/v1`은 그대로 유지하고, task contract version만 `2`로 변경합니다.
 
-- 토픽에는 그룹 요약과 원본 메시지 참조만 포함합니다.
-- 우선순위, 회신 필요 여부, 작업 필요 여부를 `message_assessments`로 분리합니다.
-- `message_count`는 `source_message_refs.length`로 계산할 수 있어 제거합니다.
+- 각 토픽은 `topic`, `summary`, `messages`를 포함합니다.
+- 각 메시지의 우선순위, 회신·처리 필요 여부와 reason은 `topics[].messages[]`에 포함합니다.
+- 메시지 수는 `messages.length`로 계산합니다.
+- LLM은 모든 reason을 생성하고, 서버는 원본 subject와 generated_at을 결합합니다.
+- Orchestrator는 조건부 reason 영속화와 reason 없는 클라이언트 응답 조립을 담당합니다.
 - 요청 본문의 구조는 같지만 `contract_version`이 `1`에서 `2`로 변경됩니다.
 - v2 엔드포인트는 `contract_version: 1` 요청을 HTTP 422로 거부합니다.
 
@@ -103,56 +105,54 @@ Content-Type: application/json
       {
         "topic": "운영 점검",
         "summary": "사전 회의록이 공유됐고, 체크리스트 업데이트와 참석 여부 회신이 요청됐습니다.",
-        "source_message_refs": [
-          "bad3d5489d1c4d858e78bbfa09a7956a",
-          "3564f786465a47a597b6d0f7cf8a564b",
-          "6058b805e7d44623bee0e8c2f58ebc87"
+        "messages": [
+          {
+            "message_ref": "bad3d5489d1c4d858e78bbfa09a7956a",
+            "subject": "운영 점검 사전 회의록 공유",
+            "priority": "NORMAL",
+            "priority_reason": "정보 공유",
+            "reply_required": false,
+            "reply_reason": "명시적인 회신 요청 없음",
+            "action_required": false,
+            "action_reason": "명시적인 작업 요청 없음"
+          },
+          {
+            "message_ref": "3564f786465a47a597b6d0f7cf8a564b",
+            "subject": "금요일까지 운영 점검 체크리스트 업데이트 요청",
+            "priority": "HIGH",
+            "priority_reason": "금요일까지 마감",
+            "reply_required": false,
+            "reply_reason": "명시적인 회신 요청 없음",
+            "action_required": true,
+            "action_reason": "체크리스트 업데이트 요청"
+          },
+          {
+            "message_ref": "6058b805e7d44623bee0e8c2f58ebc87",
+            "subject": "운영 점검 참석 여부 회신 요청",
+            "priority": "NORMAL",
+            "priority_reason": "일정 확인 요청",
+            "reply_required": true,
+            "reply_reason": "참석 여부 회신 요청",
+            "action_required": false,
+            "action_reason": "명시적인 작업 요청 없음"
+          }
         ]
       },
       {
         "topic": "메신저 로그인 장애",
         "summary": "메신저 로그인 장애를 즉시 확인해 달라는 요청입니다.",
-        "source_message_refs": [
-          "ec8ae38bc30340248ab1691a5beeb3c2"
+        "messages": [
+          {
+            "message_ref": "ec8ae38bc30340248ab1691a5beeb3c2",
+            "subject": "긴급: 메신저 로그인 장애 즉시 확인 요청",
+            "priority": "URGENT",
+            "priority_reason": "긴급 장애",
+            "reply_required": false,
+            "reply_reason": "명시적인 회신 요청 없음",
+            "action_required": true,
+            "action_reason": "장애 즉시 확인 요청"
+          }
         ]
-      }
-    ],
-    "message_assessments": [
-      {
-        "message_ref": "bad3d5489d1c4d858e78bbfa09a7956a",
-        "priority": "NORMAL",
-        "priority_reason": "정보 공유",
-        "reply_required": false,
-        "reply_reason": "명시적인 회신 요청 없음",
-        "action_required": false,
-        "action_reason": "명시적인 작업 요청 없음"
-      },
-      {
-        "message_ref": "3564f786465a47a597b6d0f7cf8a564b",
-        "priority": "HIGH",
-        "priority_reason": "금요일까지 마감",
-        "reply_required": false,
-        "reply_reason": "명시적인 회신 요청 없음",
-        "action_required": true,
-        "action_reason": "체크리스트 업데이트 요청"
-      },
-      {
-        "message_ref": "6058b805e7d44623bee0e8c2f58ebc87",
-        "priority": "NORMAL",
-        "priority_reason": "일정 확인 요청",
-        "reply_required": true,
-        "reply_reason": "참석 여부 회신 요청",
-        "action_required": false,
-        "action_reason": "명시적인 작업 요청 없음"
-      },
-      {
-        "message_ref": "ec8ae38bc30340248ab1691a5beeb3c2",
-        "priority": "URGENT",
-        "priority_reason": "긴급 장애",
-        "reply_required": false,
-        "reply_reason": "명시적인 회신 요청 없음",
-        "action_required": true,
-        "action_reason": "장애 즉시 확인 요청"
       }
     ],
     "generated_at": "2026-11-16T02:12:38.581170Z"
@@ -171,15 +171,15 @@ Content-Type: application/json
 | `result.topics` | array | Y | 하나 이상의 토픽 |
 | `topics[].topic` | string | Y | 토픽 이름 |
 | `topics[].summary` | string | Y | 그룹에 포함된 메시지 요약 |
-| `topics[].source_message_refs` | string[] | Y | 해당 토픽에 속한 원본 메시지 키 |
-| `result.message_assessments` | array | Y | 원본 메시지별 평가 |
-| `message_assessments[].message_ref` | string | Y | 요청의 `source_item_key`와 연결되는 키 |
-| `message_assessments[].priority` | enum | Y | `LOW`, `NORMAL`, `HIGH`, `URGENT`, `UNKNOWN` |
-| `message_assessments[].priority_reason` | string | Y | 1~50자 |
-| `message_assessments[].reply_required` | boolean | Y | 명시적인 회신 필요 여부 |
-| `message_assessments[].reply_reason` | string | Y | 1~50자 |
-| `message_assessments[].action_required` | boolean | Y | 명시적인 작업 필요 여부 |
-| `message_assessments[].action_reason` | string | Y | 1~50자 |
+| `topics[].messages` | array | Y | 해당 토픽에 속한 메시지별 평가. 하나 이상 |
+| `topics[].messages[].message_ref` | string | Y | 요청의 `source_item_key`와 연결되는 키 |
+| `topics[].messages[].subject` | string/null | Y | 해당 입력 쪽지의 원본 제목. 생략된 제목은 null |
+| `topics[].messages[].priority` | enum | Y | `LOW`, `NORMAL`, `HIGH`, `URGENT`, `UNKNOWN` |
+| `topics[].messages[].priority_reason` | string | Y | 1~50자 |
+| `topics[].messages[].reply_required` | boolean | Y | 명시적인 회신 필요 여부 |
+| `topics[].messages[].reply_reason` | string | Y | 1~50자 |
+| `topics[].messages[].action_required` | boolean | Y | 명시적인 작업 필요 여부 |
+| `topics[].messages[].action_reason` | string | Y | 1~50자 |
 | `result.generated_at` | RFC 3339 datetime | Y | 서버가 생성한 UTC 시각 |
 
 ### 메시지 판단 기준
@@ -204,25 +204,45 @@ Content-Type: application/json
 
 Orchestrator는 배열 순서 대신 메시지 참조 키를 기준으로 결과를 연결해야 합니다.
 
-1. 요청의 모든 `source_item_key`는 전체
-   `topics[].source_message_refs`에 정확히 한 번 나타납니다.
-2. 요청의 모든 `source_item_key`는
-   `message_assessments[].message_ref`에 정확히 한 번 나타납니다.
-3. 요청에 없는 메시지 참조는 응답에 나타나지 않습니다.
-4. `message_ref`와 `source_message_refs[]`는 요청의
-   `source_item_key`를 변경하지 않고 그대로 사용합니다.
-5. 토픽/평가 배열의 순서는 계약상 의미가 없습니다.
+1. 요청의 모든 `source_item_key`는 전체 `topics[].messages[].message_ref`에 정확히 한 번 나타납니다.
+2. 요청에 없는 메시지 참조나 중복·누락된 참조는 허용하지 않습니다.
+3. `message_ref`는 요청의 `source_item_key`를 변경하지 않고 그대로 사용합니다.
+4. 토픽/메시지 배열 순서는 계약상 의미가 없습니다.
+5. `subject`는 LLM이 생성하지 않으며 서버가 참조 키로 찾아 입력 원문을 그대로 결합합니다.
 
-## Orchestrator 처리 권장 순서
+## Orchestrator 후처리 및 reason 저장
 
-1. 요청 시 `contract_version`을 `2`로 전송합니다.
-2. HTTP 202와 `status == ACCEPTED`를 접수로 기록합니다.
-3. Callback 또는 status query의 terminal 응답에서 `status == SUCCEEDED`를 확인합니다.
-4. 응답의 `execution_id`, `task_type`, `contract_version`이 요청과 일치하는지
-   확인합니다.
-5. `message_assessments`를 `message_ref` 기준 Map으로 변환합니다.
-6. `topics[].source_message_refs`를 이용해 메시지를 토픽에 연결합니다.
-7. 알 수 없거나 누락·중복된 참조가 있으면 계약 위반으로 처리합니다.
+Callback의 camelCase와 조회 응답의 snake_case는 같은 중첩 구조입니다.
+`contract_version`은 현재 v2 수정 작업에 맞춰 2를 유지합니다. 기존의 평면
+`message_assessments` 결과와 호환되지 않으므로 두 서비스를 함께 배포해야 합니다.
+기존 AI 서버 execution/outbox에 평면 v2 결과가 있다면 배포 전 완료·소진하거나 별도 마이그레이션해야 합니다.
+Orchestrator 내부 기존 result_payload의 평면 모델과 legacy 읽기는 유지합니다.
+
+1. `execution_id`, `task_type`, `contract_version`, tenant와 소유 사용자 범위를 확인합니다.
+2. 토픽의 `messages`를 읽어 기존 메시지 참조 키와 결합합니다.
+3. `priority != UNKNOWN || reply_required || action_required`인 메시지만 별도
+   `returned_message_assessment_reason` 테이블에 저장합니다.
+4. 별도 테이블의 reason은 다음 규칙으로 정규화합니다. 원본 LLM reason은 분석 결과에 유지합니다.
+
+| 조건 | 별도 테이블에 저장되는 값 |
+| --- | --- |
+| `priority == UNKNOWN` | `priority_reason = null` |
+| `reply_required == false` | `reply_reason = null` |
+| `action_required == false` | `action_reason = null` |
+| 각 판단이 유효한 나머지 경우 | 해당 LLM reason 유지 |
+
+세 조건이 모두 부정이면 별도 테이블에 행을 만들지 않습니다. 다른 판단 때문에
+행이 저장되더라도 각 reason의 null 규칙은 독립적으로 적용합니다.
+`PROCESSING + executionId` 조건부 상태 전이와 reason INSERT는 같은 트랜잭션입니다.
+중복 callback/polling은 재저장하지 않으며, INSERT 실패 시 상태 전이도 롤백합니다.
+
+클라이언트에는 `topics[].messages[]`의 `messageRef`, 원본 `subject`, `priority`,
+`replyRequired`, `actionRequired`만 전달합니다. `priorityReason`, `replyReason`,
+`actionReason`은 클라이언트 DTO에 포함하지 않습니다. 토픽의 `topic`, `summary`와
+서버 생성 `generatedAt`은 유지합니다.
+
+Orchestrator 배포 시 `src/main/resources/db/mariadb/schema.sql`의
+`returned_message_assessment_reason` 생성 DDL을 적용해야 합니다.
 
 ## Execution Delivery Contract
 
@@ -300,7 +320,6 @@ public record ReturnedMessageTopicsSuccessResponse(
 @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
 public record ReturnedMessageTopicsResult(
     List<ReturnedMessageTopic> topics,
-    List<ReturnedMessageAssessment> messageAssessments,
     OffsetDateTime generatedAt
 ) {}
 
@@ -308,12 +327,13 @@ public record ReturnedMessageTopicsResult(
 public record ReturnedMessageTopic(
     String topic,
     String summary,
-    List<String> sourceMessageRefs
+    List<ReturnedMessageAssessment> messages
 ) {}
 
 @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
 public record ReturnedMessageAssessment(
     String messageRef,
+    String subject,
     ReturnedMessagePriority priority,
     String priorityReason,
     boolean replyRequired,
@@ -375,20 +395,8 @@ if (!"RETURNED_MESSAGE_TOPICS".equals(response.taskType())
 }
 ```
 
-## v1에서 제거된 응답 필드
+## 이전 평면 구조에서 변경된 필드
 
-다음 필드는 더 이상 `topics[]`에 존재하지 않습니다.
-
-```text
-priority
-priority_reason
-reply_required
-reply_reason
-action_required
-action_reason
-message_count
-```
-
-앞의 여섯 필드는 동일한 원본 메시지의
-`message_assessments[message_ref]`에서 조회해야 합니다. `message_count`가 필요한
-경우 `topics[].source_message_refs.size()`로 계산합니다.
+`topics[].source_message_refs`와 최상위 `message_assessments`는 제거되었습니다.
+모든 메시지별 판단은 `topics[].messages[]`에 포함됩니다. `message_count`가 필요하면
+`topics[].messages.size()`로 계산합니다.
