@@ -2,6 +2,9 @@ import json
 from collections import Counter
 from time import monotonic
 
+from app.features.returned_message_topics.llm_output import (
+    ReturnedMessageTopicsLlmOutput,
+)
 from app.features.returned_message_topics.prompts.analyze_message_prompt import (
     SYSTEM_PROMPT,
 )
@@ -42,7 +45,7 @@ def create_analyze_message_node(llm_client: LlmClient):
             {
                 "messages": [
                     {
-                        "source_message_ref": item.source_item_key,
+                        "messageRef": item.source_item_key,
                         "subject": _normalize_subject(item.subject),
                         "sequence": item.sequence,
                     }
@@ -58,15 +61,8 @@ def create_analyze_message_node(llm_client: LlmClient):
                 LlmMessage(role="user", content=user_payload),
             ],
             temperature=0.1,
-            response_format={
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "returned_message_topics_analysis_v2",
-                    "strict": True,
-                    "schema": ReturnedMessageTopicsAnalysis.model_json_schema(),
-                },
-            },
-            max_tokens=8000,
+            response_format={"type": "json_object"},
+            max_tokens=10000,
         )
         trace_development(
             "llm_prompt_payload",
@@ -95,9 +91,10 @@ def create_analyze_message_node(llm_client: LlmClient):
                 usage=response.usage,
             )
 
-            analysis = ReturnedMessageTopicsAnalysis.model_validate_json(
+            llm_output = ReturnedMessageTopicsLlmOutput.model_validate_json(
                 response.content
             )
+            analysis = llm_output.to_analysis()
             _validate_source_references(analysis, source_refs)
             trace_development(
                 "llm_validated_result_payload",

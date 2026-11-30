@@ -25,9 +25,22 @@ _load_dotenv()
 @dataclass(frozen=True)
 class Settings:
     app_env: str = os.getenv("APP_ENV", "development")
-    llm_provider: str = os.getenv("LLM_PROVIDER", "groq")
+    llm_provider: str = os.getenv("LLM_PROVIDER", "openrouter")
     groq_api_key: str = os.getenv("GROQ_API_KEY", "")
     groq_model: str = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+    openrouter_api_key: str = os.getenv("OPENROUTER_API_KEY", "")
+    openrouter_model: str = os.getenv(
+        "OPENROUTER_MODEL", "google/gemini-3.5-flash-lite"
+    )
+    openrouter_provider_order: tuple[str, ...] = tuple(
+        provider.strip()
+        for provider in os.getenv("OPENROUTER_PROVIDER_ORDER", "").split(",")
+        if provider.strip()
+    )
+    # openrouter 사용시 false 설정은 에러발생함. 원인은 추후 찾아봐야할듯. 
+    openrouter_allow_fallbacks: bool = (
+        os.getenv("OPENROUTER_ALLOW_FALLBACKS", "true").strip().lower() == "true"
+    )
     datasource_url: str = os.getenv("DATASOURCE_URL", "")
     datasource_username: str = os.getenv("DATASOURCE_USERNAME", "")
     datasource_password: str = os.getenv("DATASOURCE_PASSWORD", "")

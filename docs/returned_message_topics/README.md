@@ -25,6 +25,31 @@
 - 요청 본문의 구조는 같지만 `contract_version`이 `1`에서 `2`로 변경됩니다.
 - v2 엔드포인트는 `contract_version: 1` 요청을 HTTP 422로 거부합니다.
 
+## 내부 LLM 출력과 외부 계약
+
+LLM에는 프롬프트로 축약 출력 형식을 지시하고 JSON object 모드로 요청합니다.
+Omni AI가 응답을 축약 스키마로 검증 후 기존 분석 모델로 변환합니다.
+이 형식은 LLM 전용이며 외부 응답과 callback의 contract version 2는 유지합니다.
+
+| LLM 출력 | 분석 모델 필드 |
+| --- | --- |
+| `t`, `s`, `m` | `topic`, `summary`, `messages` |
+| `id` | `message_ref` |
+| `p` | `priority`: `U/H/N/L/X` → `URGENT/HIGH/NORMAL/LOW/UNKNOWN` |
+| `p_r_y` | `priority_reason` |
+| `r`, `r_r_y` | `reply_required`, `reply_reason` |
+| `a`, `a_r_y` | `action_required`, `action_reason` |
+
+LLM 입력의 `messageRef`는 요청의 `source_item_key`이며 출력 `id`에 그대로 보존합니다.
+각 근거는 1~50자이고, 메시지 참조의 누락·중복·미등록 값을 검증합니다.
+원본 `subject`와 `generated_at`은 기존과 동일하게 서버가 결합합니다.
+빈 입력과 빈 결과는 기존 계약에 따라 허용하지 않습니다.
+
+분류는 고객이 제목에 명시된 경우 고객 중심으로 묶을 수 있으며, 고객이 명확하지
+않으면 구체적인 업무 관계를 기준으로 묶습니다. 업무 의미를 파악할 수 없는 제목은
+`내용 확인 필요` 토픽으로 모읍니다. 우선순위·회신·작업 판단은 토픽과 독립적으로
+각 원본 제목만을 근거로 수행합니다.
+
 ## Start Endpoint
 
 ```text
