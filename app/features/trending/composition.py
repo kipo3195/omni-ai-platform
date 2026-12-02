@@ -24,20 +24,22 @@ from app.shared.llm.client.base import LlmClient
 
 def create_trending_service(
     *,
-    llm_client: LlmClient,
+    topic_evaluation_llm_client: LlmClient,
+    news_context_evaluation_llm_client: LlmClient,
+    base_question_generation_llm_client: LlmClient,
 ) -> TrendingService:
     return TrendingService(
         repository=TrendingRepository(),
         provider=GoogleTrendingProvider(limit=20),
-        evaluator=LlmTopicEvaluator(llm_client=llm_client),
+        evaluator=LlmTopicEvaluator(llm_client=topic_evaluation_llm_client),
         context_enricher=GoogleNewsContextEnricher(),
         policy=TrendingTopicSelectionPolicy(),
         news_context_evaluator=LlmNewsContextEvaluator(
-            llm_client=llm_client,
+            llm_client=news_context_evaluation_llm_client,
         ),
         news_context_selection_policy=NewsContextSelectionPolicy(),
         base_question_generator=LlmTrendingBaseQuestionGenerator(
-            llm_client=llm_client,
+            llm_client=base_question_generation_llm_client,
             batch_size=5,
         ),
     )

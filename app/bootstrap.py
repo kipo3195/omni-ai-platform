@@ -13,23 +13,36 @@ from app.features.returned_message_topics.composition import (
     create_returned_message_topics_handler,
 )
 from app.features.trending.composition import create_trending_service
-from app.shared.llm.factory import create_llm_client
+from app.shared.llm.factory import LlmFeature, create_llm_client
 
 
 def create_app() -> FastAPI:
     setup_logging()
 
-    llm_client = create_llm_client(settings)
+    topic_evaluation_llm_client = create_llm_client(
+        settings, LlmFeature.TRENDING_TOPIC_EVALUATION
+    )
+    news_context_evaluation_llm_client = create_llm_client(
+        settings, LlmFeature.TRENDING_NEWS_CONTEXT_EVALUATION
+    )
+    base_question_generation_llm_client = create_llm_client(
+        settings, LlmFeature.TRENDING_BASE_QUESTION_GENERATION
+    )
+    returned_message_topics_analysis_llm_client = create_llm_client(
+        settings, LlmFeature.RETURNED_MESSAGE_TOPICS_ANALYSIS
+    )
 
     trending_service = create_trending_service(
-        llm_client=llm_client,
+        topic_evaluation_llm_client=topic_evaluation_llm_client,
+        news_context_evaluation_llm_client=news_context_evaluation_llm_client,
+        base_question_generation_llm_client=base_question_generation_llm_client,
     )
 
     conversation_start_runner = create_conversation_start_runner(
         trending_context_provider=trending_service,
     )
     returned_message_topics_handler = create_returned_message_topics_handler(
-        llm_client=llm_client,
+        llm_client=returned_message_topics_analysis_llm_client,
     )
     returned_message_topics_execution_service = (
         create_returned_message_topics_execution_service(

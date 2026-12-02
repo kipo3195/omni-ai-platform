@@ -5,9 +5,10 @@ docker build --platform linux/amd64 -t messenger-ai-platform-v1:latest .
 docker save -o ./omni-ai-platform-latest.tar omni-ai-platform:latest
 
 # 서비스 실행 
-docker run \
-  --restart unless-stopped \
+docker run -d \
+  --name omni-ai-platform \
   --env-file .env \
+  --add-host=host.docker.internal:host-gateway  \
   -p 8000:8000 \
   omni-ai-platform:latest
 
@@ -22,6 +23,9 @@ APP_ENV=development
 # OpenRouter LLM 설정
 
 의존성을 설치한 뒤 `.env` 또는 컨테이너 환경 변수에 다음을 설정한다.
+설정 정의는 `app/core/settings/`에서 실행 환경, 공통 LLM, 데이터베이스로,
+`app/core/settings/features/`에서 Trending과 Returned Message Topics로 나뉜다.
+`app/core/config.py`가 `.env`를 읽고 `settings.xxx`로 조립한다.
 
 ```dotenv
 LLM_PROVIDER=openrouter
@@ -36,6 +40,31 @@ OPENROUTER_ALLOW_FALLBACKS=true
 `OPENROUTER_ALLOW_FALLBACKS` 기본값은 `true`이며, `false`이면 지정한 목록 밖의
 제공자를 사용하지 않는다. 모델과 제공자는 OpenRouter에서 지원하는 조합이어야 한다.
 기본 LLM provider는 `openrouter`, 모델은 `google/gemini-3.5-flash-lite`이다.
+LLM 호출 단계마다 별도 클라이언트 인스턴스를 생성한다. 설정은 **단계별 → 기능 공통 → 서비스 공통**
+순서로 적용한다. 단계에서 provider만 바꾸고 모델을 비우면
+새 provider의 기본 모델(`OPENROUTER_MODEL` 또는 `GROQ_MODEL`)을 사용한다.
+
+```dotenv
+TRENDING_LLM_PROVIDER=
+TRENDING_LLM_MODEL=
+RETURNED_MESSAGE_TOPICS_LLM_PROVIDER=
+RETURNED_MESSAGE_TOPICS_LLM_MODEL=
+
+TRENDING_TOPIC_EVALUATION_LLM_PROVIDER=
+TRENDING_TOPIC_EVALUATION_LLM_MODEL=
+TRENDING_NEWS_CONTEXT_EVALUATION_LLM_PROVIDER=
+TRENDING_NEWS_CONTEXT_EVALUATION_LLM_MODEL=
+TRENDING_BASE_QUESTION_GENERATION_LLM_PROVIDER=
+TRENDING_BASE_QUESTION_GENERATION_LLM_MODEL=
+RETURNED_MESSAGE_TOPICS_ANALYSIS_LLM_PROVIDER=
+RETURNED_MESSAGE_TOPICS_ANALYSIS_LLM_MODEL=
+```
+
+Trending 경로는 토픽 평가, 뉴스 맥락 평가, 기본 질문 생성으로 나뉜다.
+Conversation Start의 Trending 경로도 이 세 클라이언트를 사용한다.
+Returned Message Topics는 메시지 분석 클라이언트를 사용한다.
+지원 provider는 `openrouter`와 `groq`이며, OpenRouter의
+provider 순서와 fallback 설정은 모든 OpenRouter 기능에 공통 적용된다.
 기존 환경 변수에 다른 provider, 모델 또는 제공자 순서가 설정되어 있다면 위 값으로 변경한다.
 OpenRouter SDK 자동 재시도는 0회이며 reasoning은 응답에서 제외한다(추론 자체를 끄는 설정은 아님).
 Returned Message Topics는 `temperature=0.1`, `max_tokens=10000`,
