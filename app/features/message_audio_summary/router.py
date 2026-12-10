@@ -99,7 +99,9 @@ def create_message_audio_summary_router(
         if x_tenant_id != request.tenant_id:
             return problem(403, "Tenant scope does not match request")
         execution = service.accept(request)
-        response.status_code = 200 if execution.status == "FAILED" else 202
+        response.status_code = (
+            200 if execution.status in {"SUCCEEDED", "FAILED", "CANCELLED"} else 202
+        )
         return execution
 
     @router.get(

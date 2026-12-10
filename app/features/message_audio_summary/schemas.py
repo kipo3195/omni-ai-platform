@@ -89,15 +89,34 @@ class UiPart(ContractModel):
     uiText: str
 
 
+class AudioChunk(ContractModel):
+    chunkIndex: int = Field(ge=0)
+    chunkRef: str
+    format: Literal["wav"] = "wav"
+    durationMs: int = Field(gt=0)
+    sizeBytes: int = Field(gt=0)
+    expiresAt: str
+
+
+class AudioResult(ContractModel):
+    requestedVoiceType: Literal["D"] = "D"
+    voiceType: Literal["D"] = "D"
+    audioRef: str
+    status: Literal["RUNNING", "SUCCEEDED", "FAILED", "CANCELLED"]
+    chunks: list[AudioChunk] = Field(default_factory=list)
+    failureReason: str | None = None
+
+
 class ScriptResult(ContractModel):
     messageRef: str
-    uiParts: list[UiPart]
+    uiParts: list[UiPart] | None = None
+    audio: list[AudioResult] | None = None
 
 
 class ExecutionResponse(ContractModel):
     executionId: str
     taskType: Literal["MESSAGE_AUDIO_SUMMARY"] = "MESSAGE_AUDIO_SUMMARY"
     contractVersion: Literal[2] = 2
-    status: Literal["ACCEPTED", "RUNNING", "FAILED"]
+    status: Literal["ACCEPTED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED"]
     result: ScriptResult | None = None
     failureReason: str | None = None

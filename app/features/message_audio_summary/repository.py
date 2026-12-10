@@ -8,6 +8,8 @@ from typing import Protocol
 import pymysql
 
 from app.features.message_audio_summary.schemas import (
+    AudioChunk,
+    AudioResult,
     MessageAudioSummaryRequest,
     SpeechPart,
     SpeechParts,
@@ -26,6 +28,7 @@ class ExecutionRecord:
     attempt_count: int = 0
     parts: tuple[SpeechPart, ...] = ()
     failure_reason: str | None = None
+    audio: AudioResult | None = None
 
 
 class ExecutionRepository(Protocol):
@@ -144,12 +147,36 @@ class MariaDbExecutionRepository:
                 )
                 for p in cursor.fetchall()
             )
+            cursor.execute(
+                """SELECT audio_ref, status, failure_reason
+                FROM omni_ai_message_audio_summary_audio
+                WHERE tenant_id = %s AND execution_id = %s""",
+                (tenant_id, execution_id),
+            )
+            audio_row = cursor.fetchone()
+            audio = None
+            if audio_row:
+                cursor.execute(
+                    """SELECT chunk_payload FROM omni_ai_message_audio_summary_audio_chunk
+                    WHERE tenant_id = %s AND execution_id = %s ORDER BY chunk_index""",
+                    (tenant_id, execution_id),
+                )
+                audio = AudioResult(
+                    audioRef=audio_row["audio_ref"],
+                    status=audio_row["status"],
+                    failureReason=audio_row["failure_reason"],
+                    chunks=[
+                        AudioChunk.model_validate_json(c["chunk_payload"])
+                        for c in cursor.fetchall()
+                    ],
+                )
             return ExecutionRecord(
                 MessageAudioSummaryRequest.model_validate_json(row["request_payload"]),
                 row["status"],
                 row["attempt_count"],
                 parts,
                 row["failure_reason"],
+                audio,
             )
 
     def recoverable(self) -> list[tuple[str, str]]:

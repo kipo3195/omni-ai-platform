@@ -1,10 +1,34 @@
-# Message Audio Summary v2 — script preparation
+# 쪽지 음성 요약 v2 — 스크립트 준비 및 순차 TTS 처리
 
-This increment accepts only DEFAULT (`D`) and stops after durable SpeechParts
-preparation. It does not synthesize audio or report SUCCEEDED. SCRIPT_READY is
-RUNNING; a later TTS implementation will finish the execution.
+기본 음성 DEFAULT(`D`)를 지원합니다. TTS를 설정하면 단일 Worker가 저장된 각
+`ttsText`를 설정한 터널을 통해 맥의 GPT-SoVITS API에 전송합니다. WAV 데이터를
+응답으로 받아 Omni에 저장하고, 청크와 `nextIndex`를 DB에 커밋한 뒤 `PART_READY`를
+전송합니다. 모든 청크를 저장하면 `SUCCEEDED`를 커밋하고 `COMPLETED`를 전송합니다.
+`MESSAGE_AUDIO_SUMMARY_TTS_URL`이 없으면 기존 스크립트 준비까지만 처리하며,
+`SCRIPT_READY` 시점의 실행 상태는 `RUNNING`으로 유지됩니다.
+맥의 서비스·모델·참조 파일·역방향 터널은 별도로 관리합니다.
 
-## Request
+## 처리 흐름
+
+```text
+LLM → 변경 불가능한 SpeechParts 커밋 → SCRIPT_READY
+→ 실행 식별자를 enqueue (텍스트마다 DB 조회·enqueue하지 않음)
+→ 단일 TTS Worker가 실행 소유권을 확보할 때 전체 Part와 저장된 nextIndex를 한 번 읽음
+→ parts[nextIndex].ttsText → POST TTS_URL → WAV 데이터 수신
+→ WAV 완전성 검증 → Omni에 파일과 복구용 메타데이터를 원자적으로 확정
+→ DB 트랜잭션: 청크 메타데이터와 nextIndex + 1 저장
+→ 메모리의 nextIndex 갱신 → PART_READY callback
+→ 다음 Part 처리 → 전체 저장 완료 → SUCCEEDED 커밋 → COMPLETED callback
+```
+
+메모리의 `nextIndex`는 이 Worker만 변경하므로 메모리 상태에 CAS를 적용할 필요가 없습니다.
+DB의 소유권과 임대 유효기간(lease) 조건으로 이전 프로세스가 진행 상태를 커밋하지 못하게 합니다.
+현재 배포는 프로세스·복제본 1개와 TTS Worker 1개를 전제로 합니다.
+Uvicorn Worker 수나 배포 복제본 수를 늘리지 않아야 합니다. 다른 실행은 FIFO 순서로 대기합니다.
+재시도 가능한 오류가 발생하면 현재 인덱스를 유지한 채 소유권을 해제합니다.
+복구 처리가 재시도 시각에 맞춰 다시 enqueue하며, 그동안 다른 실행을 처리할 수 있습니다.
+
+## 요청
 
 `POST /ai/v1/message-audio-summary/generate`, `X-Tenant-Id: tenant-1`
 
@@ -24,18 +48,19 @@ RUNNING; a later TTS implementation will finish the execution.
 }
 ```
 
-`input.message.message_ref` is required; `input.message_ref` is not accepted.
-The same value is returned as `result.messageRef` in status and callbacks.
+`input.message.message_ref`는 필수이며, `input.message_ref`는 허용하지 않습니다.
+같은 값을 상태 조회와 callback의 `result.messageRef`로 반환합니다.
 
-New/active executions return 202, terminal replay returns 200. Identical retries
-reuse the execution; a changed immutable request returns 409. Header/body tenant
-mismatch returns 403. Validation returns 400. Storage unavailability returns 503.
-Errors use `application/problem+json` with matching HTTP/body status.
+신규 실행 또는 진행 중인 실행의 접수는 202, 이미 종료된 실행의 재접수는 200을 반환합니다.
+동일한 요청을 재시도하면 기존 실행을 재사용하고, 같은 실행 식별자로 변경된 요청을 보내면
+409를 반환합니다. 헤더와 본문의 tenant가 다르면 403, 입력 검증 실패는 400,
+저장소를 사용할 수 없으면 503을 반환합니다.
+오류 응답은 `application/problem+json` 형식이며 HTTP 상태 코드와 본문의 상태 코드가 일치합니다.
 
-## Status and callbacks
+## 상태 조회 및 callback
 
-`GET /ai/v1/message-audio-summary/executions/{executionId}` requires X-Tenant-Id.
-Unknown execution within that tenant returns 404. Status is camelCase:
+`GET /ai/v1/message-audio-summary/executions/{executionId}` 요청에는 `X-Tenant-Id`가 필요합니다.
+해당 tenant에 실행이 없으면 404를 반환합니다. 상태 응답 필드명은 camelCase를 사용합니다.
 
 ```json
 {
@@ -47,58 +72,196 @@ Unknown execution within that tenant returns 404. Status is camelCase:
 }
 ```
 
-Before preparation, `result` is omitted. Exhausted preparation errors return
-FAILED with a safe failureReason. No ttsText, internal retry/lease data or original
-body appears in either status or callbacks. SpeechParts are immutable individual
-rows, with both uiText and ttsText retained internally.
+스크립트 준비 전에는 `result`를 생략합니다. 준비 단계에서 재시도를 소진하면
+민감한 내용을 포함하지 않는 `failureReason`과 함께 `FAILED`를 반환합니다.
+상태 조회와 callback에는 `ttsText`·내부 재시도 및 lease 정보·원문 본문을 포함하지 않습니다.
+SpeechParts는 변경 불가능한 개별 행으로 저장하며, 내부적으로 `uiText`와 `ttsText`를 모두 보존합니다.
 
-After commit, SCRIPT_READY (or final FAILED) is posted to the configured
-Orchestrator base URL + `/api/v1/message-audio-summaries/execution-results`, with
-X-Tenant-Id and the status envelope plus eventId, tenantId, eventType. Retries in
-one send use the same eventId. No callback outbox or persistent resend worker.
-Callback loss is recovered through status, never by regenerating SpeechParts.
+커밋 후 설정된 Orchestrator 기본 URL에 `/api/v1/message-audio-summaries/execution-results`를
+붙인 주소로 `SCRIPT_READY` 또는 최종 `FAILED`를 POST합니다.
+`X-Tenant-Id` 헤더와 상태 응답 구조에 `eventId`·`tenantId`·`eventType`을 추가해 전송합니다.
+한 이벤트를 전송하는 동안의 재시도는 같은 `eventId`를 사용합니다.
+callback Outbox나 영속 재전송 Worker는 두지 않습니다.
+callback 유실은 상태 조회로 복구하며, 이를 위해 SpeechParts를 다시 생성하지 않습니다.
 
-## Configuration
+TTS를 처리하면 누적 상태 조회와 최종 callback에 `result.audio[]`가 추가됩니다.
 
-Uses existing DATASOURCE_URL / DATASOURCE_USERNAME / DATASOURCE_PASSWORD.
-Apply `deployment/mariadb/message_audio_summary.sql` before deployment if the
-application account does not have CREATE TABLE privilege.
-Omni owns `omni_ai_message_audio_summary_execution` and
-`omni_ai_message_audio_summary_speech_part`. These names are intentionally distinct
-from Orchestrator's `message_audio_summary_execution` when sharing a database.
-Do not alter Orchestrator's execution table to match Omni's schema. Upgrading from
-the earlier unprefixed Omni tables does not automatically migrate existing rows;
-retain them until any required recovery or data migration has been completed.
+```json
+{
+  "executionId": "execution-1",
+  "taskType": "MESSAGE_AUDIO_SUMMARY",
+  "contractVersion": 2,
+  "status": "SUCCEEDED",
+  "result": {
+    "messageRef": "message-1",
+    "uiParts": [{"chunkIndex": 0, "uiText": "결과를 회신해 주세요."}],
+    "audio": [{
+      "requestedVoiceType": "D", "voiceType": "D",
+      "audioRef": "audio-0123456789abcdef0123456789abcdef",
+      "status": "SUCCEEDED",
+      "chunks": [{
+        "chunkIndex": 0,
+        "chunkRef": "audio-0123456789abcdef0123456789abcdef/000000/audio.wav",
+        "format": "wav", "durationMs": 1200, "sizeBytes": 38444,
+        "expiresAt": "2099-01-01T00:00:00Z"
+      }]
+    }]
+  }
+}
+```
 
-| Environment variable | Default |
+`PART_READY`는 같은 응답 구조에 `eventId`·`tenantId`·`eventType`을 추가하고,
+상태는 `RUNNING`으로 전송합니다. `audio[0].chunks`에는 새로 저장한 청크만 포함하며
+`uiParts`는 생략합니다. `COMPLETED`는 전체 `uiParts`와 청크 목록의 스냅샷을 포함하고,
+실행과 음성 결과의 상태를 모두 `SUCCEEDED`로 전송합니다.
+`FAILED`도 이미 완료한 청크를 보존하며, 민감한 내용을 제외한 실행·음성 유형별 실패 사유를 포함합니다.
+공개 다운로드 endpoint는 추가하지 않습니다. `chunkRef`는 설정된 Omni 저장소 루트를 기준으로 한
+상대 경로이며, 맥의 파일 경로나 공개 URL이 아닙니다.
+
+## 설정
+
+기존 `DATASOURCE_URL`·`DATASOURCE_USERNAME`·`DATASOURCE_PASSWORD`를 사용합니다.
+애플리케이션 계정에 `CREATE TABLE` 권한이 없으면 배포 전에
+`deployment/mariadb/message_audio_summary.sql`을 적용해야 합니다.
+Omni는 기존 `omni_ai_message_audio_summary_execution`·`omni_ai_message_audio_summary_speech_part`와
+신규 `omni_ai_message_audio_summary_audio`·`omni_ai_message_audio_summary_audio_chunk` 테이블을 관리합니다.
+업데이트된 DDL을 적용하면 신규 테이블이 추가되며, 기존 스크립트는 LLM을 다시 호출하지 않고 복구합니다.
+같은 DB를 사용하더라도 Orchestrator의 `message_audio_summary_execution`과 구분되도록 이름을 정했습니다.
+Orchestrator의 실행 테이블을 Omni 스키마에 맞춰 변경하면 안 됩니다.
+이전의 접두사 없는 Omni 테이블에서 기존 행을 자동으로 이관하지 않으므로,
+필요한 복구나 데이터 이관이 끝날 때까지 해당 테이블을 보존해야 합니다.
+
+| 환경변수 | 기본값 및 설명 |
 | --- | --- |
-| MESSAGE_AUDIO_SUMMARY_LLM_PROVIDER / MESSAGE_AUDIO_SUMMARY_LLM_MODEL | inherit common LLM settings |
+| MESSAGE_AUDIO_SUMMARY_LLM_PROVIDER / MESSAGE_AUDIO_SUMMARY_LLM_MODEL | 공통 LLM 설정 상속 |
 | MESSAGE_AUDIO_SUMMARY_LLM_TIMEOUT_SECONDS | 120 |
 | MESSAGE_AUDIO_SUMMARY_EXECUTION_LEASE_SECONDS | 180 |
 | MESSAGE_AUDIO_SUMMARY_RECOVERY_POLL_INTERVAL_SECONDS | 5 |
 | MESSAGE_AUDIO_SUMMARY_MAX_ATTEMPTS | 3 |
 | MESSAGE_AUDIO_SUMMARY_RETRY_INITIAL_SECONDS | 5 |
-| MESSAGE_AUDIO_SUMMARY_CALLBACK_BASE_URL | empty (disabled) |
+| MESSAGE_AUDIO_SUMMARY_CALLBACK_BASE_URL | 빈 값이면 callback 비활성화 |
 | MESSAGE_AUDIO_SUMMARY_CALLBACK_TIMEOUT_SECONDS | 5 |
 | MESSAGE_AUDIO_SUMMARY_CALLBACK_MAX_ATTEMPTS | 3 |
+| MESSAGE_AUDIO_SUMMARY_TTS_URL | 기본값은 빈 값. 활성화하려면 `/tts`를 포함한 전체 터널 URL 지정 |
+| MESSAGE_AUDIO_SUMMARY_TTS_AUTH_HEADER | Authorization |
+| MESSAGE_AUDIO_SUMMARY_TTS_AUTH_VALUE | 기본값은 빈 값. 인증이 필요하면 `Bearer ...` 등 지정 |
+| MESSAGE_AUDIO_SUMMARY_TTS_REF_AUDIO_PATH | TTS 활성화 시 필수. 맥의 TTS 프로세스에서 읽을 수 있는 참조 음성 경로 |
+| MESSAGE_AUDIO_SUMMARY_TTS_PROMPT_TEXT | TTS 활성화 시 필수. 참조 음성에 실제 녹음된 대본 |
+| MESSAGE_AUDIO_SUMMARY_TTS_PROMPT_LANGUAGE | ko |
+| MESSAGE_AUDIO_SUMMARY_TTS_TIMEOUT_SECONDS | 300 |
+| MESSAGE_AUDIO_SUMMARY_TTS_LEASE_SECONDS | 900 |
+| MESSAGE_AUDIO_SUMMARY_TTS_MAX_ATTEMPTS | 청크별 3회 |
+| MESSAGE_AUDIO_SUMMARY_TTS_MAX_RESPONSE_BYTES | 67108864 (64 MiB) |
+| MESSAGE_AUDIO_SUMMARY_AUDIO_STORAGE_ROOT | ./data/message-audio-summary |
+| MESSAGE_AUDIO_SUMMARY_AUDIO_RETENTION_SECONDS | 86400초. 메타데이터 유효기간이며 파일을 자동 삭제하지 않음 |
 
-Lease must exceed LLM timeout. Single process, single script worker. PENDING
-retries use bounded exponential backoff; expired claims are reclaimed. After a
-script commit the LLM is never called again, including after restart. File paths,
-TTS, retention/deletion and Client delivery are outside this increment.
+[TTS 설정 예시](tts.env.example)를 참고하세요. 컨테이너에서는
+`MESSAGE_AUDIO_SUMMARY_AUDIO_STORAGE_ROOT`에 영속 볼륨을 연결해야 합니다.
+WAV는 `<root>/<audioRef>/<0으로 자릿수를 채운 chunkIndex>/audio.wav` 경로에 저장합니다.
+같은 디렉터리의 내부 메타데이터 파일(manifest)에는 입력 지문·SHA-256·청크 메타데이터를 저장합니다.
+DB 커밋 성공 여부가 불확실한 경우에도 저장이 완전히 확정된 파일 묶음만 재사용합니다.
+manifest는 Client에 노출하면 안 됩니다.
 
-## Verification
+TTS 요청은 GPT-SoVITS의 [api_v2.py 규격](https://github.com/RVC-Boss/GPT-SoVITS/blob/main/api_v2.py)을 따릅니다.
+`text`·`text_lang=ko`·`ref_audio_path`·`prompt_text`·`prompt_lang`과
+`text_split_method=cut0`·`batch_size=1`·`media_type=wav`·`streaming_mode=false`·`parallel_infer=false`를 전달합니다.
+참조 음성 옵션은 `audioRef`별로 스냅샷을 저장합니다. 환경변수를 변경해도 기존 결과를 복구할 때는
+저장된 옵션을 사용하며, 새 음성 결과부터 변경한 옵션을 적용합니다.
+TTS endpoint URL과 인증 정보는 운영 설정이므로 교체할 수 있습니다.
 
-Run the script/API/lifecycle and shared contract tests:
+LLM lease는 LLM timeout보다 길어야 합니다. TTS lease는 TTS timeout의 두 배,
+callback 처리에 필요한 시간, 저장 여유 시간을 합한 값보다 길어야 하며 시작 시 이를 검증합니다.
+HTTP 읽기 timeout은 데이터 수신이 없는 시간을 기준으로 적용하고,
+데이터를 받는 동안 전체 경과 시간도 추가로 확인합니다.
+참조 음성·모델 선택과 CPU 설정은 맥에서 관리합니다.
+
+HTTP 429·503 및 파일시스템 오류는 기존 재시도 초기 간격을 사용해 제한된 횟수만큼 재시도합니다.
+잘못된 WAV·응답 크기 초과·그 외 HTTP 오류·결과가 불확실한 통신 오류 및 timeout은
+실행을 종료하며, 뒤 청크는 실행하지 않습니다. 터널 timeout·502·504가 발생해도
+맥에서는 추론이 계속될 수 있으므로 무조건 재시도하지 않습니다.
+새 실행을 요청하기 전에 맥의 상태를 확인해야 합니다.
+프로세스가 강제로 중단되면 저장하지 못한 청크의 원격 연산이 반복될 수 있습니다.
+이 API에는 원격 작업 상태 조회나 멱등성 보장 계약이 없기 때문입니다.
+로컬에 저장이 완료된 파일은 재사용합니다.
+
+복구 처리는 스크립트만 저장되고 음성 행이 아직 없는 실행과,
+음성 처리 소유권이 만료되었거나 처리가 미완료인 실행을 찾습니다.
+저장된 `nextIndex`와 변경 불가능한 SpeechParts를 기준으로 이어서 처리합니다.
+callback 실패로 진행 상태를 되돌리거나 합성을 다시 시작하지 않으며,
+누락된 결과는 상태 조회 GET을 기준으로 복구합니다.
+callback은 동기 방식으로 제한된 횟수만큼 전송을 시도하며, 영속 Outbox는 두지 않습니다.
+callback 응답이 느리면 청크 사이의 처리 지연이 늘어납니다.
+S/A 음성·정리 스케줄링·파일 제공·Client 전달은 이번 구현 범위에 포함하지 않습니다.
+
+## 로그
+
+`execution_id`로 조회한 뒤 `audio_ref`·`chunk_index`로 범위를 좁힐 수 있습니다.
+INFO 로그 예시는 다음과 같습니다.
+
+```text
+TTS execution claimed ... next_index=0 part_count=3
+TTS request started ... chunk_index=0 attempt=1 text_chars=...
+TTS response headers ... http_status=200 content_type='audio/wav'
+TTS response received ... size_bytes=... elapsed_ms=...
+TTS file ready ... chunk_ref=... size_bytes=... duration_ms=... reused=False
+TTS chunk committed ... next_index=1
+Callback prepared ... event_id=... event_type=PART_READY chunk_index=0
+Callback response ... event_type=PART_READY attempt=1 http_status=200 elapsed_ms=...
+Callback acknowledged ... event_type=PART_READY applied=True
+TTS execution completed ... chunk_count=3
+```
+
+실패 시 민감한 내용을 제외한 사유·재시도 대기 시간 또는 오류 유형을 기록합니다.
+callback을 전달하지 못하면 `recovery=status`를 기록합니다.
+쪽지 원문·`uiText`·`ttsText`·참조 음성 대본·인증값·외부 API 오류 본문·WAV 내용은 기록하지 않습니다.
+
+HTTP 오류가 발생하면 adapter는 응답 본문을 최대 8 KiB까지 읽고,
+민감한 내용을 제외한 `provider_error_code`를 기록합니다.
+예를 들어 `MISSING_REFERENCE_AUDIO`·`UNSUPPORTED_TEXT_LANGUAGE`·`UNSUPPORTED_REFERENCE_LANGUAGE`·
+`FILE_UNREADABLE`·`REFERENCE_DURATION_INVALID` 등으로 구분합니다.
+알 수 없는 오류·JSON이 아닌 본문·크기를 초과한 본문은 `UNCLASSIFIED`로 표시하며,
+외부 API가 반환한 원문은 출력하지 않습니다.
+요청 로그에는 참조 경로의 설정 여부와 참조 대본의 길이만 기록하고 실제 내용은 기록하지 않습니다.
+
+GPT-SoVITS를 Docker에서 실행하면 `MESSAGE_AUDIO_SUMMARY_TTS_REF_AUDIO_PATH`에는
+맥 호스트 경로가 아니라 컨테이너 안에서 접근 가능한 경로를 지정해야 합니다.
+예를 들어 호스트의 참조 음성 폴더를 `/reference`에 마운트했다면 `/reference/<file>.wav`를 사용합니다.
+이미 `FAILED`인 실행은 종료 상태를 유지하므로, 설정을 수정한 뒤에는
+같은 실행 ID를 재전송하지 말고 새 실행으로 요청해야 합니다.
+
+## 검증
+
+스크립트·API·실행 수명주기 및 공통 계약 테스트는 다음 명령으로 실행합니다.
 
 ```sh
 python -m pytest app/tests/message_audio_summary app/tests/test_bootstrap.py app/tests/test_config.py app/tests/ai_task -q
 ```
 
-Local verification: 23 passed, 2 skipped (real MariaDB datasource not configured).
-The LLM and callback transport are test doubles; this does not verify live model
-quality, real MariaDB transactions or Orchestrator interoperability.
+실제 MariaDB의 트랜잭션·재시작 복구를 테스트하려면
+`TEST_DATASOURCE_URL`·`TEST_DATASOURCE_USERNAME`·`TEST_DATASOURCE_PASSWORD`를 설정합니다.
+TTS 테스트는 루프백 HTTP 서버를 실행하므로 로컬 소켓 접근 권한이 필요합니다.
+WAV 순차 생성·재시도 순서·최종 실패·DB 오류 후 기존 파일 재사용·callback 유실 및 재시도·
+누적 상태 조회·민감 정보 로그 제외를 검증합니다.
+LLM은 테스트 대체 구현을 사용하며, WAV 테스트 데이터로 실제 음성 품질을 검증하지는 않습니다.
 
-Regression run (dummy provider keys, no real LLM calls): 81 passed, 18 skipped,
-2 deselected. The two existing news batching tests contain rate-limit waits;
-they passed in an earlier regression run. Ruff checks passed for new Python files.
+Postman HTTP 시뮬레이션은 다음 명령으로 실행합니다.
+
+```sh
+postman simulation run postman/simulations/message-audio-summary.sim.yaml --port 4018 --no-history --output ndjson
+# 다른 터미널에서 실행:
+MAS_SIMULATION_BASE_URL=http://127.0.0.1:4018 python -m pytest app/tests/message_audio_summary/test_tts.py::test_postman_simulation_tts_and_callbacks -q
+```
+
+실제 주소와 참조 음성 설정을 적용하기 전까지 맥·역방향 터널·실제 Orchestrator 연동은 미검증 상태입니다.
+검증 근거와 알려진 한계는 시뮬레이션 context 문서를 참고하세요.
+테스트 대체 서버는 실제 음성 모델이 아닙니다.
+
+2026-12-10 검증 기록: 실제 MariaDB 11.4와 Postman 시뮬레이션을 사용한 대상 테스트
+48개를 통과했습니다. 전체 회귀 검증은 123개를 통과했으며,
+호출 제한 대기 시간이 있는 기존 뉴스 배치 테스트 2개는 실행 대상에서 제외했습니다.
+Ruff 검사와 diff 공백 검사를 통과했습니다.
+로컬 실행 환경은 Python 3.14와 저장소에 버전이 고정된 의존성을 사용했습니다.
+Postman workspace 조회·초기화·상태 확인은 macOS Keychain의
+`SecItemCopyMatching failed -50` 오류로 실행하지 못했습니다.
+workspace 연결이나 게시 없이 로컬 시뮬레이션은 정상 실행했습니다.
+Orbit 검색은 DNS 문제로 사용할 수 없어, GPT-SoVITS 공식 소스에서 API 규격을 직접 확인했습니다.

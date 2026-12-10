@@ -3,3 +3,4 @@ __pycache__/
 deployment/images/*
 .DS_Store
 .env
+data/message-audio-summary/

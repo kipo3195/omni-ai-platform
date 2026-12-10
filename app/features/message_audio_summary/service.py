@@ -2,6 +2,7 @@ import asyncio
 import logging
 import queue
 import threading
+import time
 import uuid
 
 import httpx
@@ -12,6 +13,7 @@ from app.features.message_audio_summary.repository import (
     ExecutionRepository,
 )
 from app.features.message_audio_summary.schemas import (
+    AudioChunk,
     ExecutionResponse,
     MessageAudioSummaryRequest,
     ScriptResult,
@@ -29,6 +31,7 @@ def to_response(record: ExecutionRecord) -> ExecutionResponse:
             uiParts=[
                 UiPart(chunkIndex=p.chunkIndex, uiText=p.uiText) for p in record.parts
             ],
+            audio=[record.audio] if record.audio else None,
         )
     return ExecutionResponse(
         executionId=record.request.execution_id,
@@ -52,6 +55,7 @@ class MessageAudioSummaryService:
         callback_base_url: str = "",
         callback_timeout_seconds: float = 5,
         callback_max_attempts: int = 3,
+        tts_worker_factory=None,
     ):
         if (
             min(
@@ -81,11 +85,18 @@ class MessageAudioSummaryService:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
+        self._tts = (
+            tts_worker_factory(repository, self._notify) if tts_worker_factory else None
+        )
 
     def start(self) -> None:
         if self._threads:
             return
         self._stop.clear()
+        if self._tts:
+            self._tts.start()
+        else:
+            logger.info("TTS disabled; executions stop at SCRIPT_READY")
         for target, name in [
             (self._worker, "mas-script"),
             (self._recover, "mas-recovery"),
@@ -103,11 +114,23 @@ class MessageAudioSummaryService:
                 + self._callback_timeout * self._callback_attempts
                 + 10
             )
+        if self._tts:
+            self._tts.close()
+        self._threads.clear()
 
     def accept(self, request: MessageAudioSummaryRequest) -> ExecutionResponse:
         record = self._repository.accept(request)
         if record.status in {"ACCEPTED", "RUNNING"} and not record.parts:
             self._enqueue((request.tenant_id, request.execution_id))
+        elif record.status == "RUNNING" and record.parts and self._tts:
+            self._tts.enqueue((request.tenant_id, request.execution_id))
+        logger.info(
+            "Message audio summary accepted tenant_id=%r execution_id=%r voice_type=%s status=%s",
+            request.tenant_id,
+            request.execution_id,
+            request.input.voice.type,
+            record.status,
+        )
         return to_response(record)
 
     def find(self, tenant_id: str, execution_id: str) -> ExecutionResponse | None:
@@ -131,6 +154,8 @@ class MessageAudioSummaryService:
             try:
                 for key in self._repository.recoverable():
                     self._enqueue(key)
+                if self._tts:
+                    self._tts.recover()
             except Exception:
                 logger.exception("Message audio summary recovery scan failed")
             self._stop.wait(self._poll)
@@ -200,6 +225,8 @@ class MessageAudioSummaryService:
             latest = self._repository.find(tenant_id, execution_id)
             if latest is not None:
                 self._notify(latest, "SCRIPT_READY")
+                if self._tts:
+                    self._tts.enqueue((tenant_id, execution_id))
         else:
             logger.warning(
                 "SpeechParts DB save skipped execution_id=%r reason=claim_lost",
@@ -214,19 +241,48 @@ class MessageAudioSummaryService:
             self._llm_timeout,
         )
 
-    def _notify(self, record: ExecutionRecord, event_type: str) -> None:
+    def _notify(
+        self,
+        record: ExecutionRecord,
+        event_type: str,
+        *,
+        chunk: AudioChunk | None = None,
+    ) -> None:
         if not self._callback_url:
+            logger.info(
+                "Callback skipped execution_id=%r event_type=%s reason=not_configured",
+                record.request.execution_id,
+                event_type,
+            )
             return
         payload = to_response(record).model_dump(mode="json", exclude_none=True)
+        if event_type == "SCRIPT_READY":
+            payload["status"] = "RUNNING"
+            payload["result"].pop("audio", None)
+        elif event_type == "PART_READY":
+            payload["status"] = "RUNNING"
+            payload["result"].pop("uiParts", None)
+            payload["result"]["audio"][0]["chunks"] = [chunk.model_dump(mode="json")]
         payload.update(
             eventId=str(uuid.uuid4()),
             tenantId=record.request.tenant_id,
             eventType=event_type,
         )
+        event_id = payload["eventId"]
+        logger.info(
+            "Callback prepared tenant_id=%r execution_id=%r event_id=%s event_type=%s status=%s chunk_index=%s",
+            record.request.tenant_id,
+            record.request.execution_id,
+            event_id,
+            event_type,
+            payload["status"],
+            chunk.chunkIndex if chunk else None,
+        )
         # Best effort only. Persistent status is the reconciliation source.
         try:
             with httpx.Client(timeout=self._callback_timeout) as client:
                 for attempt in range(self._callback_attempts):
+                    started = time.monotonic()
                     try:
                         response = client.post(
                             self._callback_url
@@ -234,15 +290,44 @@ class MessageAudioSummaryService:
                             json=payload,
                             headers={"X-Tenant-Id": record.request.tenant_id},
                         )
+                        logger.info(
+                            "Callback response execution_id=%r event_id=%s event_type=%s attempt=%s http_status=%s elapsed_ms=%s",
+                            record.request.execution_id,
+                            event_id,
+                            event_type,
+                            attempt + 1,
+                            response.status_code,
+                            round((time.monotonic() - started) * 1000),
+                        )
                         if response.is_success:
+                            try:
+                                receipt = response.json()
+                            except ValueError:
+                                receipt = None
+                            logger.info(
+                                "Callback acknowledged execution_id=%r event_id=%s event_type=%s applied=%s",
+                                record.request.execution_id,
+                                event_id,
+                                event_type,
+                                receipt.get("applied")
+                                if isinstance(receipt, dict)
+                                else None,
+                            )
                             return
                         if response.status_code < 500 and response.status_code not in {
                             408,
                             429,
                         }:
                             break
-                    except httpx.HTTPError:
-                        pass
+                    except httpx.HTTPError as exc:
+                        logger.warning(
+                            "Callback transport failed execution_id=%r event_id=%s event_type=%s attempt=%s error_type=%s",
+                            record.request.execution_id,
+                            event_id,
+                            event_type,
+                            attempt + 1,
+                            type(exc).__name__,
+                        )
                     if attempt + 1 < self._callback_attempts and self._stop.wait(
                         min(2**attempt, 5)
                     ):
@@ -253,6 +338,8 @@ class MessageAudioSummaryService:
                 record.request.execution_id,
             )
         logger.warning(
-            "Message audio summary callback not delivered execution_id=%s",
+            "Message audio summary callback not delivered execution_id=%r event_id=%s event_type=%s recovery=status",
             record.request.execution_id,
+            event_id,
+            event_type,
         )
