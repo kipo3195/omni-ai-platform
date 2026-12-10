@@ -19,6 +19,7 @@ APP_ENV=development
 # API contracts
 
 - [Returned Message Topics API Contract v2](docs/returned_message_topics/README.md)
+- [Message Audio Summary v2 — SpeechParts preparation](docs/message_audio_summary/README.md)
 
 # OpenRouter LLM 설정
 

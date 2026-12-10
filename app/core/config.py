@@ -5,9 +5,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.core.settings.database import DatabaseSettings
-from app.core.settings.llm import LlmSettings
+from app.core.settings.features.message_audio_summary import MessageAudioSummarySettings
 from app.core.settings.features.returned_message import ReturnedMessageSettings
 from app.core.settings.features.trending import TrendingSettings
+from app.core.settings.llm import LlmSettings
 from app.core.settings.runtime import RuntimeSettings
 
 
@@ -35,6 +36,7 @@ class Settings(
     TrendingSettings,
     ReturnedMessageSettings,
     DatabaseSettings,
+    MessageAudioSummarySettings,
 ):
     """공통/기능별 파일의 필드를 기존 settings.xxx 형태로 조립한다.
 

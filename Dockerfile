@@ -6,6 +6,7 @@ FROM python:3.11-slim
   RUN pip install --no-cache-dir -r requirements.txt
 
   COPY app ./app
+  COPY deployment/mariadb/message_audio_summary.sql ./deployment/mariadb/message_audio_summary.sql
 
   EXPOSE 8000
 

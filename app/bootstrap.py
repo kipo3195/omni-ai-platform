@@ -8,6 +8,9 @@ from app.core.logging_config import setup_logging
 from app.features.conversation_start.composition import (
     create_conversation_start_runner,
 )
+from app.features.message_audio_summary.composition import (
+    create_message_audio_summary_service,
+)
 from app.features.returned_message_topics.composition import (
     create_returned_message_topics_execution_service,
     create_returned_message_topics_handler,
@@ -51,9 +54,7 @@ def create_app() -> FastAPI:
             datasource_username=settings.datasource_username,
             datasource_password=settings.datasource_password,
             worker_count=settings.returned_message_worker_count,
-            execution_lease_seconds=(
-                settings.returned_message_execution_lease_seconds
-            ),
+            execution_lease_seconds=(settings.returned_message_execution_lease_seconds),
             recovery_poll_interval_seconds=(
                 settings.returned_message_recovery_poll_interval_seconds
             ),
@@ -64,18 +65,23 @@ def create_app() -> FastAPI:
             callback_poll_interval_seconds=(
                 settings.returned_message_callback_poll_interval_seconds
             ),
-            callback_max_attempts=(
-                settings.returned_message_callback_max_attempts
-            ),
+            callback_max_attempts=(settings.returned_message_callback_max_attempts),
         )
+    )
+
+    message_audio_summary_service = create_message_audio_summary_service(
+        settings=settings,
+        llm_client=create_llm_client(settings, LlmFeature.MESSAGE_AUDIO_SUMMARY),
     )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         returned_message_topics_execution_service.start()
+        message_audio_summary_service.start()
         try:
             yield
         finally:
+            message_audio_summary_service.close()
             returned_message_topics_execution_service.close()
 
     app = FastAPI(
@@ -90,13 +96,12 @@ def create_app() -> FastAPI:
                 returned_message_topics_execution_service
             ),
             trending_refresher=trending_service,
+            message_audio_summary_service=message_audio_summary_service,
         )
     )
 
     @app.get("/health")
     async def health():
-        return {
-            "status": "ok"
-        }
+        return {"status": "ok"}
 
     return app

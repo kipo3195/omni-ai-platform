@@ -27,3 +27,5 @@
 | 모델 | `RETURNED_MESSAGE_TOPICS_ANALYSIS_LLM_MODEL` | `RETURNED_MESSAGE_TOPICS_LLM_MODEL` | 선택된 provider의 `OPENROUTER_MODEL` 또는 `GROQ_MODEL` |
 
 단계별 provider를 상위 provider와 다르게 지정하고 단계별 모델을 비우면, 기능 공통 모델을 건너뛰고 새 provider의 기본 모델을 사용한다. API 키는 환경 변수나 로컬 `.env`로 전달하며 저장소에 기록하지 않는다.
+
+Message Audio Summary의 LLM·실행 복구·callback 설정은 `features/message_audio_summary.py`에 정의한다. API와 기본값은 [기능 문서](../../../docs/message_audio_summary/README.md)를 참고한다.

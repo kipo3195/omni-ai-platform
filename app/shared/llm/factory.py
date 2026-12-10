@@ -7,6 +7,7 @@ from app.core.config import Settings
 
 
 class LlmFeature(StrEnum):
+    MESSAGE_AUDIO_SUMMARY = "message_audio_summary"
     TRENDING = "trending"
     TRENDING_TOPIC_EVALUATION = "trending_topic_evaluation"
     TRENDING_NEWS_CONTEXT_EVALUATION = "trending_news_context_evaluation"

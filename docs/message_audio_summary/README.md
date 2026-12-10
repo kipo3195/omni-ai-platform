@@ -16,14 +16,16 @@ RUNNING; a later TTS implementation will finish the execution.
   "contract_version": 2,
   "input": {
     "request_id": "request-1",
-    "message_ref": "message-1",
     "type": "MESSAGE",
-    "message": {"subject": "업무 요청", "body": "오후 3시까지 API 테스트 결과를 회신해 주세요.", "body_format": "TEXT"},
+    "message": {"message_ref": "message-1", "subject": "업무 요청", "body": "오후 3시까지 API 테스트 결과를 회신해 주세요.", "body_format": "TEXT"},
     "voice": {"type": "D"},
     "audio_options": {"language": "ko", "format": "wav"}
   }
 }
 ```
+
+`input.message.message_ref` is required; `input.message_ref` is not accepted.
+The same value is returned as `result.messageRef` in status and callbacks.
 
 New/active executions return 202, terminal replay returns 200. Identical retries
 reuse the execution; a changed immutable request returns 409. Header/body tenant
@@ -61,6 +63,12 @@ Callback loss is recovered through status, never by regenerating SpeechParts.
 Uses existing DATASOURCE_URL / DATASOURCE_USERNAME / DATASOURCE_PASSWORD.
 Apply `deployment/mariadb/message_audio_summary.sql` before deployment if the
 application account does not have CREATE TABLE privilege.
+Omni owns `omni_ai_message_audio_summary_execution` and
+`omni_ai_message_audio_summary_speech_part`. These names are intentionally distinct
+from Orchestrator's `message_audio_summary_execution` when sharing a database.
+Do not alter Orchestrator's execution table to match Omni's schema. Upgrading from
+the earlier unprefixed Omni tables does not automatically migrate existing rows;
+retain them until any required recovery or data migration has been completed.
 
 | Environment variable | Default |
 | --- | --- |
