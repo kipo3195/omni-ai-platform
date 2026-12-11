@@ -29,7 +29,12 @@ from app.features.message_audio_summary.schemas import (
     AudioResult,
     MessageAudioSummaryRequest,
 )
-from app.features.message_audio_summary.tts_client import GptSoVitsClient, TtsError
+from app.features.message_audio_summary.tts_client import (
+    GptSoVitsClient,
+    TtsError,
+    provider_error_detail,
+    read_provider_error,
+)
 from app.features.message_audio_summary.tts_repository import (
     MariaDbTtsRepository,
     TtsState,
@@ -391,6 +396,27 @@ def test_callback_loss_does_not_stop_generation_and_status_has_all_chunks(
             {"message": "private provider error echoed private transcript"},
             "UNCLASSIFIED",
         ),
+        (
+            {"message": "tts failed", "Exception": "MPS backend out of memory"},
+            "DEVICE_MEMORY_EXHAUSTED",
+        ),
+        (
+            {"Exception": "Expected all tensors to be on the same device"},
+            "DEVICE_MISMATCH",
+        ),
+        (
+            {"Exception": "mat1 and mat2 must have the same dtype, but got Half and Float"},
+            "DTYPE_MISMATCH",
+        ),
+        (
+            {"Exception": "size mismatch for private model parameter"},
+            "MODEL_SHAPE_MISMATCH",
+        ),
+        (
+            {"Exception": "operator private_name is not implemented for the MPS device"},
+            "DEVICE_UNSUPPORTED",
+        ),
+        ({"Exception": "TTS produced no audio"}, "NO_AUDIO_GENERATED"),
     ],
 )
 def test_http400_logs_safe_provider_error_class(
@@ -409,6 +435,11 @@ def test_http400_logs_safe_provider_error_class(
     assert "private transcript" not in caplog.text
     assert "/private/voice.wav" not in caplog.text
     assert OPTIONS["prompt_text"] not in caplog.text
+    failed = next(r for r in caplog.records if "TTS chunk failed" in r.message)
+    assert f"http_status=400 provider_error_code={code}" in failed.message
+    assert "diagnostic_hint=" in failed.message
+    assert len(upstream.tts) == 1
+    assert service.find(*key).failureReason == "TTS_HTTP_ERROR"
 
 
 def test_callback_retry_reuses_event_id(upstream, tmp_path):
@@ -417,6 +448,76 @@ def test_callback_retry_reuses_event_id(upstream, tmp_path):
     prepare(service)
     assert len(upstream.callbacks) == 2
     assert upstream.callbacks[0] == upstream.callbacks[1]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_provider_exception_details_require_opt_in_and_redact_inputs(
+    upstream, tmp_path, caplog, enabled
+):
+    caplog.set_level("INFO", logger="app.features.message_audio_summary")
+    text = "비공개 합성 문장입니다"
+    token = "private-auth-token"
+    upstream.tts_status = [400]
+    upstream.error_body = json.dumps(
+        {
+            "message": "tts failed",
+            "Exception": (
+                f"Unexpected tensor rank 7\n{text} {OPTIONS['prompt_text']} "
+                f"{OPTIONS['ref_audio_path']} {token} {upstream.url}/tts"
+            ),
+            "unrelated": "private unrelated value",
+        }
+    ).encode()
+    client = GptSoVitsClient(
+        upstream.url + "/tts",
+        auth_value=f"Bearer {token}",
+        log_error_details=enabled,
+    )
+    with pytest.raises(TtsError, match="TTS_HTTP_ERROR"):
+        client.synthesize(text, OPTIONS, tmp_path / "unused.wav", trace="test")
+    records = [
+        r.getMessage() for r in caplog.records
+        if "TTS provider error details" in r.getMessage()
+    ]
+    assert len(records) == int(enabled)
+    if enabled:
+        assert "Unexpected tensor rank 7" in records[0]
+        assert "\\n" in records[0]
+        assert "\n" not in records[0]
+    for private in (
+        text, OPTIONS["prompt_text"], OPTIONS["ref_audio_path"], token,
+        "private unrelated value",
+    ):
+        assert private not in caplog.text
+
+
+def test_error_details_redact_before_truncating_and_escape_variants():
+    secret = '비공개 "대본"' * 200
+    detail = provider_error_detail(
+        {"Exception": f"unexpected rank {secret} {json.dumps(secret)[1:-1]}"},
+        (secret,),
+    )
+    assert detail == "Exception: unexpected rank [REDACTED] [REDACTED]"
+    assert len(provider_error_detail({"Exception": "x" * 2000}, ())) == 1000
+
+
+@pytest.mark.parametrize(
+    "body, state", [(b"not json", "non_json"), (b"x" * 8193, "oversized")]
+)
+def test_error_details_do_not_log_invalid_or_oversized_bodies(body, state):
+    response = httpx.Response(400, content=body)
+    assert read_provider_error(
+        response, time.monotonic(), 10, include_details=True
+    ) == ("UNCLASSIFIED", state, None)
+
+
+def test_error_details_setting_defaults_off_and_reads_environment(monkeypatch):
+    from app.core.settings.features.message_audio_summary import MessageAudioSummarySettings
+
+    monkeypatch.delenv("MESSAGE_AUDIO_SUMMARY_TTS_LOG_ERROR_DETAILS", raising=False)
+    assert not MessageAudioSummarySettings().message_audio_summary_tts_log_error_details
+    monkeypatch.setenv("MESSAGE_AUDIO_SUMMARY_TTS_LOG_ERROR_DETAILS", "true")
+    assert MessageAudioSummarySettings().message_audio_summary_tts_log_error_details
 
 
 def test_file_saved_before_db_failure_is_reused_after_restart(

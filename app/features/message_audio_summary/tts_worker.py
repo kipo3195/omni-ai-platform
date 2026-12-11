@@ -9,7 +9,11 @@ from app.features.message_audio_summary.audio_storage import (
     synthesis_fingerprint,
 )
 from app.features.message_audio_summary.repository import ExecutionRepository
-from app.features.message_audio_summary.tts_client import GptSoVitsClient, TtsError
+from app.features.message_audio_summary.tts_client import (
+    GptSoVitsClient,
+    TtsError,
+    provider_error_hint,
+)
 from app.features.message_audio_summary.tts_repository import MariaDbTtsRepository
 
 logger = logging.getLogger(__name__)
@@ -171,11 +175,18 @@ class TtsWorker:
                     key, owner, state.next_index, reason, delay
                 )
                 logger.warning(
-                    "TTS chunk failed %s reason=%s retry_seconds=%s applied=%s",
+                    "TTS chunk failed %s reason=%s retry_seconds=%s applied=%s "
+                    "http_status=%s provider_error_code=%s error_body_state=%s diagnostic_hint=%r",
                     trace,
                     reason,
                     delay,
                     changed,
+                    exc.http_status if isinstance(exc, TtsError) else None,
+                    exc.provider_code if isinstance(exc, TtsError) else None,
+                    exc.error_body_state if isinstance(exc, TtsError) else None,
+                    provider_error_hint(exc.provider_code)
+                    if isinstance(exc, TtsError) and exc.provider_code
+                    else None,
                 )
                 if changed and delay is None:
                     latest = self.executions.find(*key)

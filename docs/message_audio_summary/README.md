@@ -145,6 +145,7 @@ Orchestrator의 실행 테이블을 Omni 스키마에 맞춰 변경하면 안 �
 | MESSAGE_AUDIO_SUMMARY_TTS_URL | 기본값은 빈 값. 활성화하려면 `/tts`를 포함한 전체 터널 URL 지정 |
 | MESSAGE_AUDIO_SUMMARY_TTS_AUTH_HEADER | Authorization |
 | MESSAGE_AUDIO_SUMMARY_TTS_AUTH_VALUE | 기본값은 빈 값. 인증이 필요하면 `Bearer ...` 등 지정 |
+| MESSAGE_AUDIO_SUMMARY_TTS_LOG_ERROR_DETAILS | false. true이면 오류 응답의 진단 필드를 마스킹 후 최대 1000자로 기록. 진단 후 비활성화 |
 | MESSAGE_AUDIO_SUMMARY_TTS_REF_AUDIO_PATH | TTS 활성화 시 필수. 맥의 TTS 프로세스에서 읽을 수 있는 참조 음성 경로 |
 | MESSAGE_AUDIO_SUMMARY_TTS_PROMPT_TEXT | TTS 활성화 시 필수. 참조 음성에 실제 녹음된 대본 |
 | MESSAGE_AUDIO_SUMMARY_TTS_PROMPT_LANGUAGE | ko |
@@ -213,7 +214,7 @@ TTS execution completed ... chunk_count=3
 
 실패 시 민감한 내용을 제외한 사유·재시도 대기 시간 또는 오류 유형을 기록합니다.
 callback을 전달하지 못하면 `recovery=status`를 기록합니다.
-쪽지 원문·`uiText`·`ttsText`·참조 음성 대본·인증값·외부 API 오류 본문·WAV 내용은 기록하지 않습니다.
+기본 설정에서는 쪽지 원문·`uiText`·`ttsText`·참조 음성 대본·인증값·외부 API 오류 본문·WAV 내용은 기록하지 않습니다.
 
 HTTP 오류가 발생하면 adapter는 응답 본문을 최대 8 KiB까지 읽고,
 민감한 내용을 제외한 `provider_error_code`를 기록합니다.
@@ -221,7 +222,23 @@ HTTP 오류가 발생하면 adapter는 응답 본문을 최대 8 KiB까지 읽�
 `FILE_UNREADABLE`·`REFERENCE_DURATION_INVALID` 등으로 구분합니다.
 알 수 없는 오류·JSON이 아닌 본문·크기를 초과한 본문은 `UNCLASSIFIED`로 표시하며,
 외부 API가 반환한 원문은 출력하지 않습니다.
+추론 예외는 `DEVICE_MEMORY_EXHAUSTED`·`DEVICE_MISMATCH`·`DTYPE_MISMATCH`·
+`MODEL_SHAPE_MISMATCH`·`DEVICE_UNSUPPORTED`·`NO_AUDIO_GENERATED`로도 분류합니다.
+`TTS chunk failed` 로그에도 `http_status`·`provider_error_code`·`error_body_state`와
+고정된 점검 안내인 `diagnostic_hint`를 함께 기록하므로, adapter 로그를 찾지 않아도
+청크 실패 로그에서 원인 분류를 확인할 수 있습니다. 분류는 알려진 오류 문구를 기준으로 하며,
+`UNCLASSIFIED`이면 아래 진단 옵션으로 응답의 예외 필드를 확인할 수 있습니다.
 요청 로그에는 참조 경로의 설정 여부와 참조 대본의 길이만 기록하고 실제 내용은 기록하지 않습니다.
+
+분류되지 않은 오류를 Omni AI에서 진단하려면
+`MESSAGE_AUDIO_SUMMARY_TTS_LOG_ERROR_DETAILS=true`로 설정하고 재시작한 뒤 새 실행을 요청합니다.
+`TTS provider error details ... provider_error_detail='...'` 로그에서
+JSON의 `message`·`Exception`·`detail` 문자열을 확인할 수 있습니다.
+알려진 합성 텍스트·참조 대본·참조 경로·인증값·endpoint URL과 이 값들의 JSON 이스케이프 표현을
+`[REDACTED]`로 치환한 뒤 최대 1000자만 출력합니다. 줄바꿈 등은 이스케이프해 한 줄로 기록합니다.
+이 마스킹은 알 수 없는 민감 정보나 서버가 변형해서 반환한 입력까지 보장하지 않습니다.
+이 옵션은 일시적인 진단용이며, 진단 후 false로 되돌려 재시작해야 합니다.
+JSON이 아니거나 8 KiB를 초과하는 오류 본문은 진단 옵션을 켜도 출력하지 않습니다.
 
 GPT-SoVITS를 Docker에서 실행하면 `MESSAGE_AUDIO_SUMMARY_TTS_REF_AUDIO_PATH`에는
 맥 호스트 경로가 아니라 컨테이너 안에서 접근 가능한 경로를 지정해야 합니다.

@@ -10,6 +10,26 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
+PROVIDER_ERROR_HINTS = {
+    "FILE_UNREADABLE": "Check reference audio paths and permissions on the TTS server",
+    "REFERENCE_DURATION_INVALID": "Check reference audio duration on the TTS server",
+    "DEVICE_MEMORY_EXHAUSTED": "Check TTS device memory and model size",
+    "DEVICE_MISMATCH": "Check that TTS models and tensors use the same device",
+    "DTYPE_MISMATCH": "Check TTS precision settings and model tensor dtypes",
+    "MODEL_SHAPE_MISMATCH": "Check GPT and SoVITS model compatibility",
+    "DEVICE_UNSUPPORTED": "Check TTS device support and CPU fallback settings",
+    "NO_AUDIO_GENERATED": "Check TTS input text and model configuration",
+    "UNCLASSIFIED": "Enable MESSAGE_AUDIO_SUMMARY_TTS_LOG_ERROR_DETAILS to inspect the provider exception",
+}
+
+
+def provider_error_hint(code: str) -> str:
+    if code.startswith("MISSING_"):
+        return "Check required TTS request fields and reference voice configuration"
+    if code.startswith("UNSUPPORTED_"):
+        return "Check request options against the loaded TTS model and API version"
+    return PROVIDER_ERROR_HINTS.get(code, PROVIDER_ERROR_HINTS["UNCLASSIFIED"])
+
 
 def provider_error_code(payload: object) -> str:
     """Classify known upstream messages without logging reflected private input."""
@@ -47,35 +67,98 @@ def provider_error_code(payload: object) -> str:
         "audio" in message or "音频" in message
     ):
         return "REFERENCE_DURATION_INVALID"
+    for markers, code in (
+        (("out of memory",), "DEVICE_MEMORY_EXHAUSTED"),
+        (
+            ("expected all tensors to be on the same device", "found at least two devices"),
+            "DEVICE_MISMATCH",
+        ),
+        (("must have the same dtype", "expected scalar type"), "DTYPE_MISMATCH"),
+        (
+            ("size mismatch for", "shapes cannot be multiplied"),
+            "MODEL_SHAPE_MISMATCH",
+        ),
+        (
+            (
+                "not implemented for 'mps'",
+                "not implemented for the mps device",
+                "torch not compiled with cuda",
+                "not linked with support for mps",
+            ),
+            "DEVICE_UNSUPPORTED",
+        ),
+        (("tts produced no audio", "stream produced no pcm audio"), "NO_AUDIO_GENERATED"),
+    ):
+        if any(marker in message for marker in markers):
+            return code
     return "UNCLASSIFIED"
 
 
+def provider_error_detail(payload: object, redact_values: tuple[str, ...]) -> str:
+    """Extract bounded diagnostic fields; this is an opt-in, best-effort redaction."""
+    if not isinstance(payload, dict):
+        return "<no error fields>"
+    fields = []
+    for key in ("message", "Exception", "detail"):
+        value = payload.get(key)
+        if isinstance(value, str):
+            fields.append(f"{key}: {value}")
+    detail = " | ".join(fields) or "<no error fields>"
+    variants = set()
+    for value in redact_values:
+        if value:
+            variants.add(value)
+            variants.add(json.dumps(value, ensure_ascii=True)[1:-1])
+            variants.add(json.dumps(value, ensure_ascii=False)[1:-1])
+    # Redact before truncation so long/overlapping inputs cannot leak a prefix.
+    for value in sorted(variants, key=len, reverse=True):
+        detail = detail.replace(value, "[REDACTED]")
+    return detail[:1000]
+
+
 def read_provider_error(
-    response: httpx.Response, started: float, timeout: float
-) -> tuple[str, str]:
-    """Never return/log a raw provider body, which can echo text or credentials."""
+    response: httpx.Response,
+    started: float,
+    timeout: float,
+    *,
+    include_details: bool = False,
+    redact_values: tuple[str, ...] = (),
+) -> tuple[str, str, str | None]:
+    """Read a bounded response; diagnostic fields are only extracted on opt-in."""
     body = bytearray()
     try:
         for data in response.iter_bytes(chunk_size=512):
             if time.monotonic() - started > timeout:
-                return "UNCLASSIFIED", "timeout"
+                return "UNCLASSIFIED", "timeout", None
             if len(body) + len(data) > 8192:
-                return "UNCLASSIFIED", "oversized"
+                return "UNCLASSIFIED", "oversized", None
             body.extend(data)
     except httpx.HTTPError:
-        return "UNCLASSIFIED", "unavailable"
+        return "UNCLASSIFIED", "unavailable", None
     try:
         payload = json.loads(body)
     except (ValueError, UnicodeDecodeError):
-        return "UNCLASSIFIED", "non_json"
-    return provider_error_code(payload), "json"
+        return "UNCLASSIFIED", "non_json", None
+    detail = provider_error_detail(payload, redact_values) if include_details else None
+    return provider_error_code(payload), "json", detail
 
 
 class TtsError(RuntimeError):
-    def __init__(self, reason: str, *, retryable: bool = False):
+    def __init__(
+        self,
+        reason: str,
+        *,
+        retryable: bool = False,
+        http_status: int | None = None,
+        provider_code: str | None = None,
+        error_body_state: str | None = None,
+    ):
         super().__init__(reason)
         self.reason = reason
         self.retryable = retryable
+        self.http_status = http_status
+        self.provider_code = provider_code
+        self.error_body_state = error_body_state
 
 
 class GptSoVitsClient:
@@ -87,6 +170,7 @@ class GptSoVitsClient:
         max_bytes: int = 64 * 1024 * 1024,
         auth_header: str = "Authorization",
         auth_value: str = "",
+        log_error_details: bool = False,
     ):
         parsed = urlsplit(url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -99,6 +183,7 @@ class GptSoVitsClient:
         self.timeout_seconds = timeout_seconds
         self.max_bytes = max_bytes
         self.headers = {auth_header: auth_value} if auth_value else {}
+        self.log_error_details = log_error_details
 
     def synthesize(self, text: str, options: dict, target: Path, *, trace: str) -> None:
         started = time.monotonic()
@@ -130,19 +215,44 @@ class GptSoVitsClient:
                     response.headers.get("content-type", "")[:100],
                 )
                 if response.status_code != 200:
-                    code, body_state = read_provider_error(
-                        response, started, self.timeout_seconds
+                    redactions = [text, self.url]
+                    redactions.extend(self.headers.values())
+                    for value in self.headers.values():
+                        if value.lower().startswith(("bearer ", "basic ")):
+                            redactions.append(value.split(" ", 1)[1])
+                    for key in ("prompt_text", "ref_audio_path"):
+                        value = options.get(key)
+                        if isinstance(value, str):
+                            redactions.append(value)
+                    redactions.extend(options.get("aux_ref_audio_paths") or [])
+                    code, body_state, detail = read_provider_error(
+                        response,
+                        started,
+                        self.timeout_seconds,
+                        include_details=self.log_error_details,
+                        redact_values=tuple(redactions),
                     )
                     logger.warning(
-                        "TTS request rejected %s http_status=%s provider_error_code=%s error_body_state=%s",
+                        "TTS request rejected %s http_status=%s provider_error_code=%s error_body_state=%s diagnostic_hint=%r",
                         trace,
                         response.status_code,
                         code,
                         body_state,
+                        provider_error_hint(code),
                     )
+                    if detail is not None:
+                        logger.warning(
+                            "TTS provider error details %s http_status=%s provider_error_detail=%r",
+                            trace,
+                            response.status_code,
+                            detail,
+                        )
                     raise TtsError(
                         "TTS_HTTP_ERROR",
                         retryable=response.status_code in {429, 503},
+                        http_status=response.status_code,
+                        provider_code=code,
+                        error_body_state=body_state,
                     )
                 if "json" in response.headers.get("content-type", "").lower():
                     raise TtsError("TTS_INVALID_AUDIO")

@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-from app.core.settings.env import env_float, env_int, env_str
+from app.core.settings.env import env_bool, env_float, env_int, env_str
 
 
 @dataclass(frozen=True)
@@ -11,6 +11,9 @@ class MessageAudioSummarySettings:
     )
     message_audio_summary_tts_auth_value: str = env_str(
         "MESSAGE_AUDIO_SUMMARY_TTS_AUTH_VALUE"
+    )
+    message_audio_summary_tts_log_error_details: bool = env_bool(
+        "MESSAGE_AUDIO_SUMMARY_TTS_LOG_ERROR_DETAILS", "false"
     )
     message_audio_summary_tts_ref_audio_path: str = env_str(
         "MESSAGE_AUDIO_SUMMARY_TTS_REF_AUDIO_PATH"

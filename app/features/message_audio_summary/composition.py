@@ -47,6 +47,7 @@ def create_message_audio_summary_service(
             max_bytes=settings.message_audio_summary_tts_max_response_bytes,
             auth_header=settings.message_audio_summary_tts_auth_header,
             auth_value=settings.message_audio_summary_tts_auth_value,
+            log_error_details=settings.message_audio_summary_tts_log_error_details,
         )
         options = {
             "text_lang": "ko",
