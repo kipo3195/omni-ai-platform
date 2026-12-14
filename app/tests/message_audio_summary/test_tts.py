@@ -24,6 +24,7 @@ from app.features.message_audio_summary.audio_storage import (
 from app.features.message_audio_summary.composition import (
     create_message_audio_summary_service,
 )
+from app.features.message_audio_summary.download import MariaDbAudioChunkRepository
 from app.features.message_audio_summary.repository import MariaDbExecutionRepository
 from app.features.message_audio_summary.schemas import (
     AudioResult,
@@ -725,7 +726,12 @@ def test_mariadb_tts_restart_fencing_and_final_snapshot(upstream, tmp_path):
             state.expires_at,
             lambda p: p.write_bytes(wav_bytes()),
         )
+        downloads = MariaDbAudioChunkRepository(connections)
+        assert downloads.find_chunk(key[0], state.audio_ref, 0) is None
         assert repository.save_chunk(key, "old", chunk, 30)
+        assert downloads.find_chunk(key[0], state.audio_ref, 0) == chunk
+        assert downloads.find_chunk("other-tenant", state.audio_ref, 0) is None
+        assert downloads.find_chunk(key[0], state.audio_ref, 1) is None
         assert not repository.save_chunk(key, "old", chunk, 30)
         with connections.connection() as connection, connection.cursor() as cursor:
             cursor.execute(

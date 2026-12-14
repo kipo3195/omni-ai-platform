@@ -5,6 +5,12 @@ from app.core.settings.env import env_bool, env_float, env_int, env_str
 
 @dataclass(frozen=True)
 class MessageAudioSummarySettings:
+    message_audio_summary_download_auth_header: str = env_str(
+        "MESSAGE_AUDIO_SUMMARY_DOWNLOAD_AUTH_HEADER", "X-API-Key"
+    )
+    message_audio_summary_download_auth_value: str = env_str(
+        "MESSAGE_AUDIO_SUMMARY_DOWNLOAD_AUTH_VALUE"
+    )
     message_audio_summary_tts_url: str = env_str("MESSAGE_AUDIO_SUMMARY_TTS_URL")
     message_audio_summary_tts_auth_header: str = env_str(
         "MESSAGE_AUDIO_SUMMARY_TTS_AUTH_HEADER", "Authorization"

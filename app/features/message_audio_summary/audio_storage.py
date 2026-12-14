@@ -28,6 +28,14 @@ class AudioStorage:
             raise ValueError("invalid internal audio identity")
         return self.root / audio_ref / f"{index:06d}"
 
+    def download_path(self, audio_ref: str, index: int, size_bytes: int) -> Path:
+        path = (self._bundle(audio_ref, index) / "audio.wav").resolve()
+        if not path.is_relative_to(self.root):
+            raise OSError("audio path escapes storage root")
+        if not path.is_file() or path.stat().st_size != size_bytes:
+            raise OSError("stored audio unavailable or size mismatch")
+        return path
+
     def _inspect(self, path: Path) -> tuple[int, int]:
         size = path.stat().st_size
         if size > self.max_bytes:

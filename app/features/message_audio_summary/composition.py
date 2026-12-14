@@ -1,5 +1,9 @@
 from app.core.config import Settings
 from app.features.message_audio_summary.audio_storage import AudioStorage
+from app.features.message_audio_summary.download import (
+    AudioChunkDownloadService,
+    MariaDbAudioChunkRepository,
+)
 from app.features.message_audio_summary.generator import SpeechPartsGenerator
 from app.features.message_audio_summary.repository import MariaDbExecutionRepository
 from app.features.message_audio_summary.service import MessageAudioSummaryService
@@ -90,4 +94,19 @@ def create_message_audio_summary_service(
         callback_timeout_seconds=settings.message_audio_summary_callback_timeout_seconds,
         callback_max_attempts=settings.message_audio_summary_callback_max_attempts,
         tts_worker_factory=tts_factory,
+    )
+
+
+def create_audio_chunk_download_service(
+    *, settings: Settings
+) -> AudioChunkDownloadService:
+    return AudioChunkDownloadService(
+        MariaDbAudioChunkRepository(
+            MariaDbConnections(
+                settings.datasource_url,
+                settings.datasource_username,
+                settings.datasource_password,
+            )
+        ),
+        AudioStorage(settings.message_audio_summary_audio_storage_root),
     )

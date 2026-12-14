@@ -115,8 +115,45 @@ TTS를 처리하면 누적 상태 조회와 최종 callback에 `result.audio[]`�
 `uiParts`는 생략합니다. `COMPLETED`는 전체 `uiParts`와 청크 목록의 스냅샷을 포함하고,
 실행과 음성 결과의 상태를 모두 `SUCCEEDED`로 전송합니다.
 `FAILED`도 이미 완료한 청크를 보존하며, 민감한 내용을 제외한 실행·음성 유형별 실패 사유를 포함합니다.
-공개 다운로드 endpoint는 추가하지 않습니다. `chunkRef`는 설정된 Omni 저장소 루트를 기준으로 한
+Orchestrator용 내부 다운로드 endpoint를 제공합니다. `chunkRef`는 설정된 Omni 저장소 루트를 기준으로 한
 상대 경로이며, 맥의 파일 경로나 공개 URL이 아닙니다.
+
+## 청크 다운로드
+
+`GET /ai/v1/message-audio-summary/audio/{audioRef}/chunks/{chunkIndex}`
+
+Orchestrator가 `X-Tenant-Id`와 설정된 서비스 인증 헤더를 보내면, 해당 tenant에 속한
+커밋된 WAV 청크 하나를 반환합니다. `chunkIndex`는 0부터 시작하는 정수입니다.
+전체 실행이 `RUNNING`이어도 커밋된 청크는 다운로드할 수 있습니다.
+준비 여부 polling과 사용자별 쪽지 접근 권한 확인은 Orchestrator가 담당합니다.
+Omni의 GET은 합성을 시작하거나 청크 준비를 기다리지 않습니다.
+
+성공 응답은 `200`, `Content-Type: audio/wav`, 실제 파일 크기의 `Content-Length`,
+`Cache-Control: no-store`와 WAV 원본 바이너리입니다. Range 헤더가 있어도 전체 청크를
+200으로 반환하며, JSON·Base64·multipart·redirect를 사용하지 않습니다.
+
+| 상황 | HTTP 상태 |
+| --- | --- |
+| 식별자 또는 tenant 헤더가 잘못됨/누락됨 | 400 |
+| 설정된 서비스 API key 불일치/누락 | 403 |
+| tenant에 속한 audio 또는 커밋된 청크 없음 | 404 |
+| 청크 expiresAt 만료 | 410 |
+| DB 조회 실패, 메타데이터 손상, 파일 누락 또는 크기 불일치 | 503 |
+
+오류는 `application/problem+json`으로 반환합니다. 저장소 경로와 DB 오류 상세는 노출하지 않습니다.
+파일이 존재해도 청크 DB 커밋 전에는 제공하지 않으며, 파일 경로는 검증한 audioRef와
+chunkIndex로 계산합니다. manifest와 저장소 루트 밖을 가리키는 파일은 제공하지 않습니다.
+
+서비스 인증 설정은 다음 두 환경변수를 사용합니다.
+
+- `MESSAGE_AUDIO_SUMMARY_DOWNLOAD_AUTH_HEADER`: 기본값 `X-API-Key`.
+- `MESSAGE_AUDIO_SUMMARY_DOWNLOAD_AUTH_VALUE`: 기본값 빈 값. 빈 값이면 endpoint 자체의
+  API key 검증을 생략합니다. 운영에서는 Orchestrator의 `service-api-keys.ai` 설정과 맞추거나,
+  인증을 수행하는 내부 프록시 뒤에서만 접근하도록 배포합니다.
+
+TTS Worker와 다운로드 API는 동일한 `MESSAGE_AUDIO_SUMMARY_AUDIO_STORAGE_ROOT`를 사용해야 합니다.
+TTS가 비활성화되어 있어도 기존 파일 다운로드는 가능합니다. 복제본을 늘리면 모든 API 인스턴스가
+동일한 파일을 읽을 수 있는 공유 저장소가 필요합니다. 만료된 파일은 디스크에 남아 있어도 반환하지 않습니다.
 
 ## 설정
 
@@ -192,7 +229,7 @@ callback 실패로 진행 상태를 되돌리거나 합성을 다시 시작하�
 누락된 결과는 상태 조회 GET을 기준으로 복구합니다.
 callback은 동기 방식으로 제한된 횟수만큼 전송을 시도하며, 영속 Outbox는 두지 않습니다.
 callback 응답이 느리면 청크 사이의 처리 지연이 늘어납니다.
-S/A 음성·정리 스케줄링·파일 제공·Client 전달은 이번 구현 범위에 포함하지 않습니다.
+S/A 음성·정리 스케줄링·Client 직접 전달은 이번 구현 범위에 포함하지 않습니다.
 
 ## 로그
 

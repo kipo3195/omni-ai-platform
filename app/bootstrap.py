@@ -9,7 +9,11 @@ from app.features.conversation_start.composition import (
     create_conversation_start_runner,
 )
 from app.features.message_audio_summary.composition import (
+    create_audio_chunk_download_service,
     create_message_audio_summary_service,
+)
+from app.features.message_audio_summary.download import (
+    create_audio_chunk_download_router,
 )
 from app.features.returned_message_topics.composition import (
     create_returned_message_topics_execution_service,
@@ -98,6 +102,15 @@ def create_app() -> FastAPI:
             trending_refresher=trending_service,
             message_audio_summary_service=message_audio_summary_service,
         )
+    )
+
+    app.include_router(
+        create_audio_chunk_download_router(
+            create_audio_chunk_download_service(settings=settings),
+            auth_header=settings.message_audio_summary_download_auth_header,
+            auth_value=settings.message_audio_summary_download_auth_value,
+        ),
+        prefix="/ai/v1",
     )
 
     @app.get("/health")

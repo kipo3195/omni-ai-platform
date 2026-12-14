@@ -568,7 +568,13 @@ def test_bootstrap_registers_script_api_and_manages_service_lifecycle(monkeypatc
     monkeypatch.setattr(
         bootstrap, "create_message_audio_summary_service", lambda **kwargs: service
     )
+    monkeypatch.setattr(
+        bootstrap, "create_audio_chunk_download_service", lambda **kwargs: object()
+    )
     with TestClient(bootstrap.create_app()) as client:
+        assert "/ai/v1/message-audio-summary/audio/{audioRef}/chunks/{chunkIndex}" in (
+            client.get("/openapi.json").json()["paths"]
+        )
         response = client.post(
             "/ai/v1/message-audio-summary/generate",
             json=PAYLOAD,
