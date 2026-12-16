@@ -1,8 +1,10 @@
-"""HTTP-only adapter; the GPT-SoVITS process and tunnel are externally managed."""
+"""HTTP adapters for WAV synthesis providers."""
 
 import json
 import logging
+import math
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -70,7 +72,10 @@ def provider_error_code(payload: object) -> str:
     for markers, code in (
         (("out of memory",), "DEVICE_MEMORY_EXHAUSTED"),
         (
-            ("expected all tensors to be on the same device", "found at least two devices"),
+            (
+                "expected all tensors to be on the same device",
+                "found at least two devices",
+            ),
             "DEVICE_MISMATCH",
         ),
         (("must have the same dtype", "expected scalar type"), "DTYPE_MISMATCH"),
@@ -87,7 +92,10 @@ def provider_error_code(payload: object) -> str:
             ),
             "DEVICE_UNSUPPORTED",
         ),
-        (("tts produced no audio", "stream produced no pcm audio"), "NO_AUDIO_GENERATED"),
+        (
+            ("tts produced no audio", "stream produced no pcm audio"),
+            "NO_AUDIO_GENERATED",
+        ),
     ):
         if any(marker in message for marker in markers):
             return code
@@ -161,7 +169,16 @@ class TtsError(RuntimeError):
         self.error_body_state = error_body_state
 
 
-class GptSoVitsClient:
+@dataclass(frozen=True)
+class TtsTiming:
+    request_seconds: float
+    provider_metrics: dict[str, float]
+
+
+class WavTtsClient:
+    provider: str
+    metrics_headers: tuple[str, ...] = ()
+
     def __init__(
         self,
         url: str,
@@ -185,7 +202,12 @@ class GptSoVitsClient:
         self.headers = {auth_header: auth_value} if auth_value else {}
         self.log_error_details = log_error_details
 
-    def synthesize(self, text: str, options: dict, target: Path, *, trace: str) -> None:
+    def request_body(self, text: str, options: dict) -> dict:
+        return {**options, "text": text}
+
+    def synthesize(
+        self, text: str, options: dict, target: Path, *, trace: str
+    ) -> TtsTiming:
         started = time.monotonic()
         logger.info(
             "TTS request started %s text_chars=%s ref_audio_configured=%s prompt_text_chars=%s",
@@ -204,7 +226,7 @@ class GptSoVitsClient:
                 client.stream(
                     "POST",
                     self.url,
-                    json={**options, "text": text},
+                    json=self.request_body(text, options),
                     headers=self.headers,
                 ) as response,
             ):
@@ -254,8 +276,17 @@ class GptSoVitsClient:
                         provider_code=code,
                         error_body_state=body_state,
                     )
-                if "json" in response.headers.get("content-type", "").lower():
+                media_type = response.headers.get("content-type", "").split(";", 1)[0]
+                if not self.accepts_media_type(media_type.strip().lower()):
                     raise TtsError("TTS_INVALID_AUDIO")
+                metrics = {}
+                for header in self.metrics_headers:
+                    try:
+                        value = float(response.headers.get(header, ""))
+                    except ValueError:
+                        continue
+                    if math.isfinite(value) and value >= 0:
+                        metrics[header[2:].lower().replace("-", "_")] = value
                 size = 0
                 with target.open("wb") as output:
                     for data in response.iter_bytes():
@@ -265,13 +296,42 @@ class GptSoVitsClient:
                         if size > self.max_bytes:
                             raise TtsError("TTS_RESPONSE_TOO_LARGE")
                         output.write(data)
+            elapsed = time.monotonic() - started
             logger.info(
                 "TTS response received %s size_bytes=%s elapsed_ms=%s",
                 trace,
                 size,
-                round((time.monotonic() - started) * 1000),
+                round(elapsed * 1000),
             )
+            return TtsTiming(elapsed, metrics)
         except httpx.TimeoutException:
             raise TtsError("TTS_TIMEOUT_UNCERTAIN") from None
         except httpx.HTTPError:
             raise TtsError("TTS_TRANSPORT_UNCERTAIN") from None
+
+    def accepts_media_type(self, media_type: str) -> bool:
+        return "json" not in media_type
+
+
+class GptSoVitsClient(WavTtsClient):
+    provider = "GPTSOVITS"
+
+
+class QwenTtsClient(WavTtsClient):
+    provider = "QWEN"
+    metrics_headers = (
+        "X-Audio-Seconds",
+        "X-Token-Seconds",
+        "X-Decode-Seconds",
+        "X-Encode-Seconds",
+        "X-Total-Seconds",
+        "X-Queue-Seconds",
+        "X-RTF",
+    )
+
+    def request_body(self, text: str, options: dict) -> dict:
+        # The server's runtime.env sets voice and language when they are omitted.
+        return {"text": text}
+
+    def accepts_media_type(self, media_type: str) -> bool:
+        return media_type == "audio/wav"

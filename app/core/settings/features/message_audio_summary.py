@@ -12,6 +12,21 @@ class MessageAudioSummarySettings:
         "MESSAGE_AUDIO_SUMMARY_DOWNLOAD_AUTH_VALUE"
     )
     message_audio_summary_tts_url: str = env_str("MESSAGE_AUDIO_SUMMARY_TTS_URL")
+    message_audio_summary_tts_provider: str = env_str(
+        "MESSAGE_AUDIO_SUMMARY_TTS_PROVIDER", "GPTSOVITS"
+    )
+    message_audio_summary_tts_max_active_executions: int = env_int(
+        "MESSAGE_AUDIO_SUMMARY_TTS_MAX_ACTIVE_EXECUTIONS", "3"
+    )
+    message_audio_summary_tts_worker_count: int = env_int(
+        "MESSAGE_AUDIO_SUMMARY_TTS_WORKER_COUNT", "2"
+    )
+    message_audio_summary_tts_max_chunk_chars: int = env_int(
+        "MESSAGE_AUDIO_SUMMARY_TTS_MAX_CHUNK_CHARS", "100"
+    )
+    message_audio_summary_tts_max_chunks: int = env_int(
+        "MESSAGE_AUDIO_SUMMARY_TTS_MAX_CHUNKS", "5"
+    )
     message_audio_summary_tts_auth_header: str = env_str(
         "MESSAGE_AUDIO_SUMMARY_TTS_AUTH_HEADER", "Authorization"
     )

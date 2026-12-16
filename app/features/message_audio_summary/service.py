@@ -85,25 +85,33 @@ class MessageAudioSummaryService:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
+        self._callbacks: queue.Queue[tuple[ExecutionRecord, str, AudioChunk | None]] = (
+            queue.Queue(maxsize=1024)
+        )
         self._tts = (
-            tts_worker_factory(repository, self._notify) if tts_worker_factory else None
+            tts_worker_factory(repository, self._schedule_callback)
+            if tts_worker_factory
+            else None
         )
 
     def start(self) -> None:
         if self._threads:
             return
         self._stop.clear()
+        workers = [
+            (self._worker, "mas-script"),
+            (self._recover, "mas-recovery"),
+        ]
+        if self._callback_url:
+            workers.insert(0, (self._callback_worker, "mas-callback"))
+        for target, name in workers:
+            thread = threading.Thread(target=target, name=name, daemon=True)
+            self._threads.append(thread)
+            thread.start()
         if self._tts:
             self._tts.start()
         else:
             logger.info("TTS disabled; executions stop at SCRIPT_READY")
-        for target, name in [
-            (self._worker, "mas-script"),
-            (self._recover, "mas-recovery"),
-        ]:
-            thread = threading.Thread(target=target, name=name, daemon=True)
-            self._threads.append(thread)
-            thread.start()
 
     def close(self) -> None:
         self._stop.set()
@@ -117,6 +125,12 @@ class MessageAudioSummaryService:
         if self._tts:
             self._tts.close()
         self._threads.clear()
+        while True:
+            try:
+                self._callbacks.get_nowait()
+            except queue.Empty:
+                break
+            self._callbacks.task_done()
 
     def accept(self, request: MessageAudioSummaryRequest) -> ExecutionResponse:
         record = self._repository.accept(request)
@@ -211,7 +225,7 @@ class MessageAudioSummaryService:
             if changed:
                 latest = self._repository.find(tenant_id, execution_id)
                 if latest is not None and latest.status == "FAILED":
-                    self._notify(latest, "FAILED")
+                    self._schedule_callback(latest, "FAILED")
             return
         # Outside generation exception handling: uncertain commit must not be
         # misclassified as an LLM failure or trigger an immediate regeneration.
@@ -224,7 +238,7 @@ class MessageAudioSummaryService:
             )
             latest = self._repository.find(tenant_id, execution_id)
             if latest is not None:
-                self._notify(latest, "SCRIPT_READY")
+                self._schedule_callback(latest, "SCRIPT_READY")
                 if self._tts:
                     self._tts.enqueue((tenant_id, execution_id))
         else:
@@ -240,6 +254,42 @@ class MessageAudioSummaryService:
             ),
             self._llm_timeout,
         )
+
+    def _schedule_callback(
+        self,
+        record: ExecutionRecord,
+        event_type: str,
+        *,
+        chunk: AudioChunk | None = None,
+    ) -> None:
+        if not self._callback_url or not self._threads:
+            self._notify(record, event_type, chunk=chunk)
+            return
+        try:
+            self._callbacks.put_nowait((record, event_type, chunk))
+        except queue.Full:
+            logger.warning(
+                "Callback queue full execution_id=%r event_type=%s recovery=status",
+                record.request.execution_id,
+                event_type,
+            )
+
+    def _callback_worker(self) -> None:
+        while not self._stop.is_set():
+            try:
+                record, event_type, chunk = self._callbacks.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            try:
+                self._notify(record, event_type, chunk=chunk)
+            except Exception:  # noqa: BLE001 — preserve later best-effort deliveries
+                logger.warning(
+                    "Callback worker failed execution_id=%r event_type=%s recovery=status",
+                    record.request.execution_id,
+                    event_type,
+                )
+            finally:
+                self._callbacks.task_done()
 
     def _notify(
         self,

@@ -59,10 +59,13 @@ class MessageAudioSummaryRequest(
     contract_version: Literal[2]
 
 
+MAX_SPEECH_PART_TEXT_CHARS = 2000
+
+
 class SpeechPart(ContractModel):
     chunkIndex: int = Field(ge=0)
-    uiText: str = Field(min_length=1, max_length=2000)
-    ttsText: str = Field(min_length=1, max_length=2000)
+    uiText: str = Field(min_length=1, max_length=MAX_SPEECH_PART_TEXT_CHARS)
+    ttsText: str = Field(min_length=1, max_length=MAX_SPEECH_PART_TEXT_CHARS)
 
     @field_validator("uiText", "ttsText")
     @classmethod

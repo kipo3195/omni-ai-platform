@@ -48,6 +48,17 @@ CREATE TABLE IF NOT EXISTS omni_ai_message_audio_summary_audio_chunk (
         REFERENCES omni_ai_message_audio_summary_audio (tenant_id, execution_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
+CREATE TABLE IF NOT EXISTS omni_ai_message_audio_summary_tts_generation (
+    tenant_id VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,
+    execution_id VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,
+    worker_owner VARCHAR(64) NOT NULL,
+    lease_until DOUBLE NOT NULL,
+    chunk_attempts TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, execution_id),
+    CONSTRAINT fk_omni_ai_mas_generation_audio FOREIGN KEY (tenant_id, execution_id)
+        REFERENCES omni_ai_message_audio_summary_audio (tenant_id, execution_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
 CREATE TABLE IF NOT EXISTS omni_ai_message_audio_summary_speech_part (
     tenant_id VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,
     execution_id VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,

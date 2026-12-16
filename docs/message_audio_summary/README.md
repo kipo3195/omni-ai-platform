@@ -1,9 +1,9 @@
-# 쪽지 음성 요약 v2 — 스크립트 준비 및 순차 TTS 처리
+# 쪽지 음성 요약 v2 — 스크립트 준비 및 TTS 처리
 
-기본 음성 DEFAULT(`D`)를 지원합니다. TTS를 설정하면 단일 Worker가 저장된 각
-`ttsText`를 설정한 터널을 통해 맥의 GPT-SoVITS API에 전송합니다. WAV 데이터를
-응답으로 받아 Omni에 저장하고, 청크와 `nextIndex`를 DB에 커밋한 뒤 `PART_READY`를
-전송합니다. 모든 청크를 저장하면 `SUCCEEDED`를 커밋하고 `COMPLETED`를 전송합니다.
+기본 음성 DEFAULT(`D`)를 지원합니다. TTS Worker는 저장된 `ttsText`를 설정한 GPT-SoVITS 또는 Qwen API에 전송합니다.
+WAV가 저장되면 Scheduler가 다음 청크를 배정하고, Result Worker가 독립적으로 청크를 DB에 반영합니다.
+Result Worker가 커밋을 마치면 `PART_READY`를 별도 콜백 워커에 넘깁니다.
+모든 청크를 저장하면 `SUCCEEDED`를 커밋하고 `COMPLETED`를 전달합니다.
 `MESSAGE_AUDIO_SUMMARY_TTS_URL`이 없으면 기존 스크립트 준비까지만 처리하며,
 `SCRIPT_READY` 시점의 실행 상태는 `RUNNING`으로 유지됩니다.
 맥의 서비스·모델·참조 파일·역방향 터널은 별도로 관리합니다.
@@ -11,20 +11,22 @@
 ## 처리 흐름
 
 ```text
-LLM → 변경 불가능한 SpeechParts 커밋 → SCRIPT_READY
-→ 실행 식별자를 enqueue (텍스트마다 DB 조회·enqueue하지 않음)
-→ 단일 TTS Worker가 실행 소유권을 확보할 때 전체 Part와 저장된 nextIndex를 한 번 읽음
+LLM → SpeechParts 커밋 → SCRIPT_READY 콜백 요청
+→ READY 이벤트 → Scheduler가 실행을 활성화 (기본 3개)
+→ TTS Worker가 실행 소유권을 확보할 때 전체 Part와 저장된 nextIndex를 한 번 읽음
 → parts[nextIndex].ttsText → POST TTS_URL → WAV 데이터 수신
 → WAV 완전성 검증 → Omni에 파일과 복구용 메타데이터를 원자적으로 확정
-→ DB 트랜잭션: 청크 메타데이터와 nextIndex + 1 저장
-→ 메모리의 nextIndex 갱신 → PART_READY callback
-→ 다음 Part 처리 → 전체 저장 완료 → SUCCEEDED 커밋 → COMPLETED callback
+├─ CHUNK_GENERATED → 다음 청크를 FIFO 큐 끝에 배정하거나 활성 슬롯 반환
+└─ Result Queue → 청크 DB 반영 → PART_READY 콜백 요청
+                 → 모든 청크 DB 반영 완료 → SUCCEEDED → COMPLETED 콜백 요청
 ```
 
-메모리의 `nextIndex`는 이 Worker만 변경하므로 메모리 상태에 CAS를 적용할 필요가 없습니다.
-DB의 소유권과 임대 유효기간(lease) 조건으로 이전 프로세스가 진행 상태를 커밋하지 못하게 합니다.
-현재 배포는 프로세스·복제본 1개와 TTS Worker 1개를 전제로 합니다.
-Uvicorn Worker 수나 배포 복제본 수를 늘리지 않아야 합니다. 다른 실행은 FIFO 순서로 대기합니다.
+동일 실행에서는 한 번에 한 청크를 생성합니다. 활성 슬롯은 마지막 WAV 생성 시 반환합니다.
+결과는 각자의 `chunkIndex`에 저장하며, `nextIndex`는 0번부터 이어지는 연속 저장 구간의 다음 번호입니다.
+예를 들어 1번이 먼저 저장돼도 `nextIndex`는 0이고, 0번까지 저장되면 2가 됩니다.
+생성 소유권과 청크별 시도 횟수는 별도 DB 행에서 관리하므로 결과 저장 트랜잭션의 행 잠금이 다음 청크 합성을 막지 않습니다.
+활성 실행 수와 TTS Worker 수는 프로세스 단위입니다. 현재 배포는 프로세스·복제본 1개를 전제로 합니다.
+Result Queue가 가득 차면 결과 슬롯이 생길 때까지 생성 워커가 기다립니다.
 재시도 가능한 오류가 발생하면 현재 인덱스를 유지한 채 소유권을 해제합니다.
 복구 처리가 재시도 시각에 맞춰 다시 enqueue하며, 그동안 다른 실행을 처리할 수 있습니다.
 
@@ -161,7 +163,8 @@ TTS가 비활성화되어 있어도 기존 파일 다운로드는 가능합니�
 애플리케이션 계정에 `CREATE TABLE` 권한이 없으면 배포 전에
 `deployment/mariadb/message_audio_summary.sql`을 적용해야 합니다.
 Omni는 기존 `omni_ai_message_audio_summary_execution`·`omni_ai_message_audio_summary_speech_part`와
-신규 `omni_ai_message_audio_summary_audio`·`omni_ai_message_audio_summary_audio_chunk` 테이블을 관리합니다.
+`omni_ai_message_audio_summary_audio`·`omni_ai_message_audio_summary_audio_chunk`·
+`omni_ai_message_audio_summary_tts_generation` 테이블을 관리합니다.
 업데이트된 DDL을 적용하면 신규 테이블이 추가되며, 기존 스크립트는 LLM을 다시 호출하지 않고 복구합니다.
 같은 DB를 사용하더라도 Orchestrator의 `message_audio_summary_execution`과 구분되도록 이름을 정했습니다.
 Orchestrator의 실행 테이블을 Omni 스키마에 맞춰 변경하면 안 됩니다.
@@ -180,11 +183,16 @@ Orchestrator의 실행 테이블을 Omni 스키마에 맞춰 변경하면 안 �
 | MESSAGE_AUDIO_SUMMARY_CALLBACK_TIMEOUT_SECONDS | 5 |
 | MESSAGE_AUDIO_SUMMARY_CALLBACK_MAX_ATTEMPTS | 3 |
 | MESSAGE_AUDIO_SUMMARY_TTS_URL | 기본값은 빈 값. 활성화하려면 `/tts`를 포함한 전체 터널 URL 지정 |
+| MESSAGE_AUDIO_SUMMARY_TTS_PROVIDER | `GPTSOVITS` 또는 `QWEN`. 기본값은 `GPTSOVITS` |
+| MESSAGE_AUDIO_SUMMARY_TTS_MAX_ACTIVE_EXECUTIONS | 3 |
+| MESSAGE_AUDIO_SUMMARY_TTS_WORKER_COUNT | 2. 실제 동시 TTS 요청 상한 |
+| MESSAGE_AUDIO_SUMMARY_TTS_MAX_CHUNK_CHARS | 100. 신규 LLM 결과의 `ttsText` 길이 상한. 초과 결과는 기존 LLM 재시도 정책 적용 |
+| MESSAGE_AUDIO_SUMMARY_TTS_MAX_CHUNKS | 5. 신규 LLM 결과의 실행당 최대 청크 수 |
 | MESSAGE_AUDIO_SUMMARY_TTS_AUTH_HEADER | Authorization |
 | MESSAGE_AUDIO_SUMMARY_TTS_AUTH_VALUE | 기본값은 빈 값. 인증이 필요하면 `Bearer ...` 등 지정 |
 | MESSAGE_AUDIO_SUMMARY_TTS_LOG_ERROR_DETAILS | false. true이면 오류 응답의 진단 필드를 마스킹 후 최대 1000자로 기록. 진단 후 비활성화 |
-| MESSAGE_AUDIO_SUMMARY_TTS_REF_AUDIO_PATH | TTS 활성화 시 필수. 맥의 TTS 프로세스에서 읽을 수 있는 참조 음성 경로 |
-| MESSAGE_AUDIO_SUMMARY_TTS_PROMPT_TEXT | TTS 활성화 시 필수. 참조 음성에 실제 녹음된 대본 |
+| MESSAGE_AUDIO_SUMMARY_TTS_REF_AUDIO_PATH | GPT-SoVITS에 필수. TTS 서버에서 읽을 수 있는 참조 음성 경로 |
+| MESSAGE_AUDIO_SUMMARY_TTS_PROMPT_TEXT | GPT-SoVITS에 필수. 참조 음성에 실제 녹음된 대본 |
 | MESSAGE_AUDIO_SUMMARY_TTS_PROMPT_LANGUAGE | ko |
 | MESSAGE_AUDIO_SUMMARY_TTS_TIMEOUT_SECONDS | 300 |
 | MESSAGE_AUDIO_SUMMARY_TTS_LEASE_SECONDS | 900 |
@@ -193,6 +201,9 @@ Orchestrator의 실행 테이블을 Omni 스키마에 맞춰 변경하면 안 �
 | MESSAGE_AUDIO_SUMMARY_AUDIO_STORAGE_ROOT | ./data/message-audio-summary |
 | MESSAGE_AUDIO_SUMMARY_AUDIO_RETENTION_SECONDS | 86400초. 메타데이터 유효기간이며 파일을 자동 삭제하지 않음 |
 
+LLM이 짧게 나눈 인접 청크는 저장 전에 `uiText`와 `ttsText`를 함께 묶습니다. 합친 `ttsText`는 설정 길이 안에 유지하고, 저장할 청크의 `chunkIndex`는 0부터 다시 부여합니다.
+LLM은 [음성 요약 프롬프트](../../app/features/message_audio_summary/speech_parts_prompt.md)에 따라 핵심 정보와 맥락을 먼저 선별하고, 발화 표기를 기준으로 전체 분량을 계획합니다. 기본 설정에서는 100자, 200자, 300자 같은 청크 단위에 가깝게 작성합니다.
+
 [TTS 설정 예시](tts.env.example)를 참고하세요. 컨테이너에서는
 `MESSAGE_AUDIO_SUMMARY_AUDIO_STORAGE_ROOT`에 영속 볼륨을 연결해야 합니다.
 WAV는 `<root>/<audioRef>/<0으로 자릿수를 채운 chunkIndex>/audio.wav` 경로에 저장합니다.
@@ -200,15 +211,15 @@ WAV는 `<root>/<audioRef>/<0으로 자릿수를 채운 chunkIndex>/audio.wav` �
 DB 커밋 성공 여부가 불확실한 경우에도 저장이 완전히 확정된 파일 묶음만 재사용합니다.
 manifest는 Client에 노출하면 안 됩니다.
 
-TTS 요청은 GPT-SoVITS의 [api_v2.py 규격](https://github.com/RVC-Boss/GPT-SoVITS/blob/main/api_v2.py)을 따릅니다.
+GPT-SoVITS 요청은 [api_v2.py 규격](https://github.com/RVC-Boss/GPT-SoVITS/blob/main/api_v2.py)을 따릅니다.
 `text`·`text_lang=ko`·`ref_audio_path`·`prompt_text`·`prompt_lang`과
 `text_split_method=cut0`·`batch_size=1`·`media_type=wav`·`streaming_mode=false`·`parallel_infer=false`를 전달합니다.
 참조 음성 옵션은 `audioRef`별로 스냅샷을 저장합니다. 환경변수를 변경해도 기존 결과를 복구할 때는
 저장된 옵션을 사용하며, 새 음성 결과부터 변경한 옵션을 적용합니다.
-TTS endpoint URL과 인증 정보는 운영 설정이므로 교체할 수 있습니다.
+Qwen은 `/tts`에 `text`만 POST하며 서버의 `runtime.env` 기본 음성·언어를 사용합니다. 기본 서버 포트는 9884입니다.
+진행 중인 오디오 실행은 최초 Provider 설정으로만 재개되므로 Provider 전환은 기존 실행을 완료한 뒤 적용합니다.
 
-LLM lease는 LLM timeout보다 길어야 합니다. TTS lease는 TTS timeout의 두 배,
-callback 처리에 필요한 시간, 저장 여유 시간을 합한 값보다 길어야 하며 시작 시 이를 검증합니다.
+LLM lease는 LLM timeout보다 길어야 합니다. TTS lease는 TTS timeout의 두 배와 저장 여유 시간을 합한 값보다 길어야 합니다.
 HTTP 읽기 timeout은 데이터 수신이 없는 시간을 기준으로 적용하고,
 데이터를 받는 동안 전체 경과 시간도 추가로 확인합니다.
 참조 음성·모델 선택과 CPU 설정은 맥에서 관리합니다.
@@ -224,14 +235,19 @@ HTTP 429·503 및 파일시스템 오류는 기존 재시도 초기 간격을 �
 
 복구 처리는 스크립트만 저장되고 음성 행이 아직 없는 실행과,
 음성 처리 소유권이 만료되었거나 처리가 미완료인 실행을 찾습니다.
-저장된 `nextIndex`와 변경 불가능한 SpeechParts를 기준으로 이어서 처리합니다.
+저장된 `nextIndex` 이후부터 이어서 처리합니다. 먼저 커밋된 청크는 건너뛰고 WAV만 저장된 청크는 manifest를 검증해 DB에 반영합니다.
+따라서 큐 이벤트를 잃거나 DB 커밋 전에 재시작해도 파일이 확정된 청크를 다시 합성할 필요가 없습니다.
 callback 실패로 진행 상태를 되돌리거나 합성을 다시 시작하지 않으며,
 누락된 결과는 상태 조회 GET을 기준으로 복구합니다.
-callback은 동기 방식으로 제한된 횟수만큼 전송을 시도하며, 영속 Outbox는 두지 않습니다.
-callback 응답이 느리면 청크 사이의 처리 지연이 늘어납니다.
+별도 콜백 워커가 메모리 큐에서 이벤트를 가져와 제한된 횟수만큼 전송을 시도합니다.
+Orchestrator는 큐 포화나 재시작으로 전달되지 않은 이벤트도 상태 조회 polling으로 복구합니다.
 S/A 음성·정리 스케줄링·Client 직접 전달은 이번 구현 범위에 포함하지 않습니다.
 
 ## 로그
+
+`TTS timing`은 새로 합성하고 검증한 WAV마다 기록합니다. `request_rtf`는 Omni의 HTTP 요청 소요 시간을 WAV 길이로 나눈 값입니다.
+Qwen은 응답 헤더의 `provider_audio_seconds`, `provider_token_seconds`, `provider_decode_seconds`, `provider_encode_seconds`,
+`provider_total_seconds`, `provider_queue_seconds`, `provider_rtf`도 기록합니다. 동시성 조정 시 `worker_count`별 `provider_rtf`와 `provider_queue_seconds` 추이를 비교합니다.
 
 `execution_id`로 조회한 뒤 `audio_ref`·`chunk_index`로 범위를 좁힐 수 있습니다.
 INFO 로그 예시는 다음과 같습니다.

@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import os
+import queue
 import threading
 import time
 import uuid
@@ -17,6 +18,8 @@ import pymysql
 import pytest
 
 from app.core.config import Settings
+from app.core.settings.features.message_audio_summary import MessageAudioSummarySettings
+from app.features.message_audio_summary import composition
 from app.features.message_audio_summary.audio_storage import (
     AudioStorage,
     synthesis_fingerprint,
@@ -32,6 +35,7 @@ from app.features.message_audio_summary.schemas import (
 )
 from app.features.message_audio_summary.tts_client import (
     GptSoVitsClient,
+    QwenTtsClient,
     TtsError,
     provider_error_detail,
     read_provider_error,
@@ -90,6 +94,8 @@ def upstream():
         body=wav_bytes(),
         error_body=b'{"message":"private provider error"}',
         delay=0,
+        tts_headers={},
+        callback_gate=None,
     )
 
     class Handler(BaseHTTPRequestHandler):
@@ -108,6 +114,8 @@ def upstream():
                 state.callback_headers.append(self.headers.get("X-Tenant-Id"))
                 status = state.callback_status.pop(0) if state.callback_status else 200
                 body = b'{"applied":true}'
+                if state.callback_gate is not None:
+                    state.callback_gate.wait(timeout=3)
             else:
                 status, body = 501, b""
             self.send_response(status)
@@ -118,6 +126,9 @@ def upstream():
                 else "application/json",
             )
             self.send_header("Content-Length", str(len(body)))
+            if self.path == "/tts" and status == 200:
+                for name, value in state.tts_headers.items():
+                    self.send_header(name, value)
             self.end_headers()
             try:
                 self.wfile.write(body)
@@ -138,7 +149,7 @@ class MemoryTtsRepository:
     def __init__(self, executions):
         self.executions = executions
         self.state = None
-        self.attempt = 0
+        self.attempts = {}
         self.owner = None
         self.retry_at = 0
 
@@ -171,21 +182,25 @@ class MemoryTtsRepository:
         return replace(self.state)
 
     def begin_attempt(self, key, owner, index, lease):
-        assert owner == self.owner and index == self.state.next_index
-        self.attempt += 1
-        return self.attempt
+        assert owner == self.owner
+        self.attempts[index] = self.attempts.get(index, 0) + 1
+        return self.attempts[index]
 
     def save_chunk(self, key, owner, chunk, lease):
-        assert owner == self.owner and chunk.chunkIndex == self.state.next_index
+        assert owner == self.owner
         record = self.executions.find(*key)
+        chunks = {saved.chunkIndex: saved for saved in record.audio.chunks}
+        if chunk.chunkIndex in chunks:
+            return False
+        chunks[chunk.chunkIndex] = chunk
         self.executions.records[key] = replace(
             record,
             audio=record.audio.model_copy(
-                update={"chunks": [*record.audio.chunks, chunk]}
+                update={"chunks": [chunks[index] for index in sorted(chunks)]}
             ),
         )
-        self.state.next_index += 1
-        self.attempt = 0
+        while self.state.next_index in chunks:
+            self.state.next_index += 1
         return True
 
     def fail_attempt(self, key, owner, index, reason, retry_seconds):
@@ -205,7 +220,8 @@ class MemoryTtsRepository:
         return True
 
     def finish(self, key, owner, count):
-        assert self.state.next_index == count and owner == self.owner
+        if self.state.next_index != count or owner != self.owner:
+            return False
         record = self.executions.find(*key)
         self.executions.records[key] = replace(
             record,
@@ -312,6 +328,167 @@ def test_real_http_sequential_wavs_partial_callbacks_status_and_logs(
         assert part["ttsText"] not in caplog.text
     assert OPTIONS["prompt_text"] not in caplog.text
     assert "ttsText" not in json.dumps(upstream.callbacks)
+
+
+def test_qwen_sends_text_only_and_logs_provider_timing(
+    upstream, tmp_path, caplog, monkeypatch
+):
+    caplog.set_level("INFO", logger="app.features.message_audio_summary")
+    upstream.tts_headers = {
+        "X-Audio-Seconds": "0.1",
+        "X-Token-Seconds": "0.02",
+        "X-Decode-Seconds": "0.01",
+        "X-Encode-Seconds": "0.004",
+        "X-Total-Seconds": "0.034",
+        "X-Queue-Seconds": "0.001",
+        "X-RTF": "0.34",
+    }
+    executions = MemoryRepository()
+    repository = MemoryTtsRepository(executions)
+    monkeypatch.setattr(composition, "MariaDbExecutionRepository", lambda _: executions)
+    monkeypatch.setattr(
+        composition, "MariaDbTtsRepository", lambda _, **options: repository
+    )
+    monkeypatch.setenv("MESSAGE_AUDIO_SUMMARY_TTS_PROVIDER", "QWEN")
+    monkeypatch.setenv("MESSAGE_AUDIO_SUMMARY_TTS_MAX_ACTIVE_EXECUTIONS", "4")
+    monkeypatch.setenv("MESSAGE_AUDIO_SUMMARY_TTS_WORKER_COUNT", "3")
+    monkeypatch.setenv("MESSAGE_AUDIO_SUMMARY_TTS_MAX_CHUNK_CHARS", "95")
+    settings = replace(
+        Settings(),
+        datasource_url="mariadb://localhost/message_audio_summary_test",
+        message_audio_summary_tts_url=upstream.url + "/tts",
+        message_audio_summary_tts_ref_audio_path="",
+        message_audio_summary_tts_prompt_text="",
+        message_audio_summary_audio_storage_root=str(tmp_path),
+    )
+    llm = Llm([json.dumps(THREE_PARTS)])
+    service = create_message_audio_summary_service(settings=settings, llm_client=llm)
+    assert isinstance(service._tts.client, QwenTtsClient)
+    assert (service._tts._max_active_executions, service._tts._worker_count) == (4, 3)
+    service._tts._execute(prepare(service))
+
+    assert upstream.tts == [
+        {"text": " ".join(p["ttsText"] for p in THREE_PARTS["speechParts"])}
+    ]
+    for header, value in upstream.tts_headers.items():
+        metric = header[2:].lower().replace("-", "_")
+        assert f"provider_{metric}={float(value):.6f}" in caplog.text
+    assert "provider=QWEN" in caplog.text
+    assert "wav_seconds=0.100" in caplog.text
+    assert "95자 이하" in llm.requests[0].messages[0].content
+
+
+def test_slow_script_callback_does_not_delay_synthesis(upstream, tmp_path):
+    upstream.callback_gate = threading.Event()
+    service, _, _ = build_service(upstream, tmp_path)
+    request = MessageAudioSummaryRequest.model_validate(PAYLOAD)
+    service.start()
+    try:
+        service.accept(request)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if (
+                service.find(request.tenant_id, request.execution_id).status
+                == "SUCCEEDED"
+            ):
+                break
+            time.sleep(0.01)
+        assert (
+            service.find(request.tenant_id, request.execution_id).status == "SUCCEEDED"
+        )
+        assert len(upstream.tts) == 3
+    finally:
+        upstream.callback_gate.set()
+        service.close()
+
+
+def test_next_chunk_synthesizes_while_result_commit_is_blocked(upstream, tmp_path, monkeypatch):
+    service, _, repository = build_service(upstream, tmp_path)
+    result_started = threading.Event()
+    allow_commit = threading.Event()
+    save_chunk = repository.save_chunk
+
+    def delayed_commit(key, owner, chunk, lease):
+        if chunk.chunkIndex == 0:
+            result_started.set()
+            assert allow_commit.wait(timeout=5)
+        return save_chunk(key, owner, chunk, lease)
+
+    monkeypatch.setattr(repository, "save_chunk", delayed_commit)
+    key = prepare(service)
+    service.start()
+    try:
+        assert result_started.wait(timeout=3)
+        deadline = time.monotonic() + 3
+        while len(upstream.tts) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(upstream.tts) == 3
+        assert service.find(*key).result.audio[0].chunks == []
+        allow_commit.set()
+        deadline = time.monotonic() + 3
+        while service.find(*key).status == "RUNNING" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert service.find(*key).status == "SUCCEEDED"
+    finally:
+        allow_commit.set()
+        service.close()
+
+
+def test_scheduler_rotates_chunks_and_caps_active_executions(
+    upstream, tmp_path, monkeypatch
+):
+    service, _, _ = build_service(upstream, tmp_path)
+    worker = service._tts
+    resumed = []
+    complete = threading.Event()
+
+    def chunks(key):
+        resumed.append((key, 0))
+        yield True
+        resumed.append((key, 1))
+        if len(resumed) == 8:
+            complete.set()
+        yield False
+
+    monkeypatch.setattr(worker, "_execution_chunks", chunks)
+    worker._worker_count = 1
+    worker._max_active_executions = 3
+    a, b, c, d = [("tenant-1", name) for name in "ABCD"]
+    for key in (a, b, c, d):
+        worker.enqueue(key)
+    worker.start()
+    try:
+        assert complete.wait(timeout=2)
+    finally:
+        worker.close()
+    assert resumed == [(a, 0), (b, 0), (c, 0), (a, 1), (b, 1), (c, 1), (d, 0), (d, 1)]
+
+
+def test_scheduler_caps_concurrent_tts_work(upstream, tmp_path, monkeypatch):
+    service, _, _ = build_service(upstream, tmp_path)
+    worker = service._tts
+    started = queue.Queue()
+    release = threading.Event()
+
+    def chunks(key):
+        started.put(key)
+        release.wait(timeout=2)
+        yield False
+
+    monkeypatch.setattr(worker, "_execution_chunks", chunks)
+    a, b, c = [("tenant-1", name) for name in "ABC"]
+    for key in (a, b, c):
+        worker.enqueue(key)
+    worker.start()
+    try:
+        assert {started.get(timeout=2), started.get(timeout=2)} == {a, b}
+        with pytest.raises(queue.Empty):
+            started.get(timeout=0.05)
+        release.set()
+        assert started.get(timeout=2) == c
+    finally:
+        release.set()
+        worker.close()
 
 
 def test_first_chunk_retry_blocks_later_chunks_and_does_not_repeat_llm(
@@ -513,8 +690,6 @@ def test_error_details_do_not_log_invalid_or_oversized_bodies(body, state):
 
 
 def test_error_details_setting_defaults_off_and_reads_environment(monkeypatch):
-    from app.core.settings.features.message_audio_summary import MessageAudioSummarySettings
-
     monkeypatch.delenv("MESSAGE_AUDIO_SUMMARY_TTS_LOG_ERROR_DETAILS", raising=False)
     assert not MessageAudioSummarySettings().message_audio_summary_tts_log_error_details
     monkeypatch.setenv("MESSAGE_AUDIO_SUMMARY_TTS_LOG_ERROR_DETAILS", "true")
@@ -634,7 +809,9 @@ def test_mariadb_composition_runs_background_tts_once(upstream, tmp_path):
                 ).status_code
                 == 200
             )
-        assert len(upstream.tts) == 3
+        assert upstream.tts == [
+            {**OPTIONS, "text": " ".join(p["ttsText"] for p in THREE_PARTS["speechParts"])}
+        ]
         assert len(llm.requests) == 1
     finally:
         service.close()
@@ -728,14 +905,36 @@ def test_mariadb_tts_restart_fencing_and_final_snapshot(upstream, tmp_path):
         )
         downloads = MariaDbAudioChunkRepository(connections)
         assert downloads.find_chunk(key[0], state.audio_ref, 0) is None
-        assert repository.save_chunk(key, "old", chunk, 30)
-        assert downloads.find_chunk(key[0], state.audio_ref, 0) == chunk
-        assert downloads.find_chunk("other-tenant", state.audio_ref, 0) is None
-        assert downloads.find_chunk(key[0], state.audio_ref, 1) is None
-        assert not repository.save_chunk(key, "old", chunk, 30)
         with connections.connection() as connection, connection.cursor() as cursor:
             cursor.execute(
-                "UPDATE omni_ai_message_audio_summary_audio SET lease_until=0 WHERE tenant_id=%s AND execution_id=%s",
+                """SELECT next_index FROM omni_ai_message_audio_summary_audio
+                WHERE tenant_id=%s AND execution_id=%s FOR UPDATE""",
+                key,
+            )
+            # The result transaction can hold this row without blocking generation.
+            assert repository.begin_attempt(key, "old", 1, 30) == 1
+            connection.rollback()
+        later, _ = AudioStorage(tmp_path).obtain(
+            state.audio_ref,
+            1,
+            synthesis_fingerprint(THREE_PARTS["speechParts"][1]["ttsText"], OPTIONS),
+            state.expires_at,
+            lambda p: p.write_bytes(wav_bytes()),
+        )
+        assert repository.save_chunk(key, "old", later, 30)
+        assert not repository.save_chunk(key, "old", later, 30)
+        assert downloads.find_chunk(key[0], state.audio_ref, 1) == later
+        assert downloads.find_chunk("other-tenant", state.audio_ref, 1) is None
+        with connections.connection() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                """SELECT next_index FROM omni_ai_message_audio_summary_audio
+                WHERE tenant_id=%s AND execution_id=%s""",
+                key,
+            )
+            assert cursor.fetchone()["next_index"] == 0
+            cursor.execute(
+                """UPDATE omni_ai_message_audio_summary_tts_generation SET lease_until=0
+                WHERE tenant_id=%s AND execution_id=%s""",
                 key,
             )
             connection.commit()
@@ -745,7 +944,8 @@ def test_mariadb_tts_restart_fencing_and_final_snapshot(upstream, tmp_path):
         service._tts._execute(key)
         assert service.find(*key).status == "SUCCEEDED"
         assert len(service.find(*key).result.audio[0].chunks) == 3
-        assert len(upstream.tts) == 2  # recovery starts at nextIndex=1
+        assert upstream.tts == [{**OPTIONS, "text": THREE_PARTS["speechParts"][2]["ttsText"]}]
+        assert downloads.find_chunk(key[0], state.audio_ref, 0) == chunk
         assert key not in repository.recoverable()
         assert len(llm.requests) == 1
         restored = MariaDbExecutionRepository(connections).find(*key)

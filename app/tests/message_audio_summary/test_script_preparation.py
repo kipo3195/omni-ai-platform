@@ -433,6 +433,72 @@ def test_html_normalization_and_single_llm_call():
     assert "bad()" not in llm.requests[0].messages[1].content
 
 
+def test_generator_enforces_configured_tts_chunk_length():
+    message = MessageAudioSummaryRequest.model_validate(PAYLOAD).input.message
+    limit = len(PARTS["speechParts"][0]["ttsText"])
+    assert asyncio.run(
+        SpeechPartsGenerator(Llm(), max_chunk_chars=limit).generate(message)
+    )
+
+    llm = Llm()
+    with pytest.raises(ValueError, match="configured TTS chunk length"):
+        asyncio.run(
+            SpeechPartsGenerator(llm, max_chunk_chars=limit - 1).generate(message)
+        )
+    assert f"{limit - 1}자 이하" in llm.requests[0].messages[0].content
+
+
+def test_generator_enforces_configured_tts_chunk_count():
+    message = MessageAudioSummaryRequest.model_validate(PAYLOAD).input.message
+    part = PARTS["speechParts"][0]
+    llm = Llm([json.dumps({"speechParts": [part, {**part, "chunkIndex": 1}]})])
+    with pytest.raises(ValueError, match="configured TTS chunk count"):
+        asyncio.run(SpeechPartsGenerator(llm, max_chunks=1).generate(message))
+    assert "최대 1개" in llm.requests[0].messages[0].content
+
+
+@pytest.mark.parametrize("limit,draft,two,three", [(100, 220, 200, 300), (80, 176, 160, 240)])
+def test_generator_plans_total_spoken_length_in_chunk_units(limit, draft, two, three):
+    message = MessageAudioSummaryRequest.model_validate(PAYLOAD).input.message
+    llm = Llm()
+    asyncio.run(
+        SpeechPartsGenerator(llm, max_chunk_chars=limit, max_chunks=5).generate(message)
+    )
+
+    prompt = llm.requests[0].messages[0].content
+    assert f"전체 ttsText 기준으로 {limit}자의 배수" in prompt
+    assert f"초안이 {draft}자라면" in prompt
+    assert f"{two}자 안팎의 두 청크" in prompt
+    assert f"전체를 {three}자에 가까운 분량" in prompt
+    assert f"각 ttsText는 공백과 문장부호를 포함해 {limit}자 이하" in prompt
+    assert "최대 5개" in prompt
+    assert f"모든 ttsText의 합산 길이는 최대 {5 * limit}자" in prompt
+    assert "## 1.4 발언 및 인용문" in prompt
+    assert "## 2.4 숫자 및 단위" in prompt
+    assert "청크당 권장 최대 길이는 ttsText 기준 120자" not in prompt
+
+
+def test_generator_packs_adjacent_short_chunks_before_validating_count(caplog):
+    message = MessageAudioSummaryRequest.model_validate(PAYLOAD).input.message
+    source = [
+        {"chunkIndex": index, "uiText": f"표시 {index}.", "ttsText": "가" * (length - 1) + "."}
+        for index, length in enumerate((24, 27, 39, 43, 40))
+    ]
+    llm = Llm([json.dumps({"speechParts": source})])
+    caplog.set_level("INFO")
+    result = asyncio.run(
+        SpeechPartsGenerator(llm, max_chunk_chars=100, max_chunks=2).generate(message)
+    )
+
+    assert [part.chunkIndex for part in result.speechParts] == [0, 1]
+    assert [len(part.ttsText) for part in result.speechParts] == [92, 84]
+    assert [part.uiText for part in result.speechParts] == ["표시 0. 표시 1. 표시 2.", "표시 3. 표시 4."]
+    assert " ".join(part.ttsText for part in result.speechParts) == " ".join(
+        part["ttsText"] for part in source
+    )
+    assert "llm_part_count=5 tts_chunk_chars=[92, 84] max_chunk_chars=100" in caplog.text
+
+
 def test_enqueue_failure_removes_set_marker(monkeypatch):
     service = make_service()
 
