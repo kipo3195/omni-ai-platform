@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import time
 from pathlib import Path
 
@@ -58,6 +59,74 @@ def pack_speech_parts(parts: SpeechParts, max_chunk_chars: int) -> SpeechParts:
     return SpeechParts(speechParts=packed)
 
 
+def render_speech_parts_prompt(
+    max_chunk_chars: int | None, max_chunks: int | None
+) -> str:
+    # Without TTS settings, the response schema still caps parts at 2000 chars / 200 items.
+    chunk_chars = max_chunk_chars or MAX_SPEECH_PART_TEXT_CHARS
+    chunk_count = max_chunks or 200
+    target_min = max(1, round(chunk_chars * 0.75))
+    two_total = chunk_chars * 2
+    three_total = chunk_chars * 3
+    draft_length = two_total + chunk_chars // 5
+    length_plan = (
+        "핵심 정보와 이를 이해하는 데 필요한 맥락을 선별한 뒤, "
+        f"발화 표기를 적용한 전체 ttsText 기준으로 {chunk_chars}자의 배수에 가까운 "
+        "목표 분량을 정합니다. 여러 청크가 필요하면 각각 설정 길이에 가깝게 구성합니다."
+    )
+    if chunk_chars >= 5 and chunk_count >= 3:
+        length_plan += (
+            f"\n\n초안이 {draft_length}자라면 의미를 유지하며 표현을 압축해 "
+            f"{two_total}자 안팎의 두 청크로 구성할 수 있는지 확인합니다. "
+            f"필수 내용과 맥락에 세 청크가 필요하다면 전체를 {three_total}자에 가까운 "
+            "분량으로 계획하되, 원문에 있는 전달 가치가 높은 정보만 사용합니다."
+        )
+
+    prompt = SYSTEM_PROMPT
+    # These fixed examples assume a particular chunk size and can contradict settings.
+    for name in ("DEFAULT_DISTRIBUTION_EXAMPLES", "DEFAULT_EXAMPLES"):
+        prompt, removed = re.subn(
+            rf"\{{\{{{name}_START\}}\}}.*?\{{\{{{name}_END\}}\}}",
+            "",
+            prompt,
+            flags=re.DOTALL,
+        )
+        if removed != 1:
+            raise ValueError(f"SpeechParts prompt block is missing: {name}")
+    if chunk_chars < 5 or chunk_count < 3:
+        prompt, removed = re.subn(
+            r"\{\{MULTI_CHUNK_EXAMPLE_START\}\}.*?\{\{MULTI_CHUNK_EXAMPLE_END\}\}",
+            "",
+            prompt,
+            flags=re.DOTALL,
+        )
+        if removed != 1:
+            raise ValueError("SpeechParts prompt block is missing: MULTI_CHUNK_EXAMPLE")
+
+    replacements = {
+        "CONTENT_LENGTH_GUIDANCE": length_plan,
+        "TARGET_LENGTH_TABLE": "\n".join(
+            f"- {count}개 청크: 전체 ttsText 약 {target_min * count}~{chunk_chars * count}자"
+            for count in range(1, min(chunk_count, 5) + 1)
+        ),
+        "MAX_CHUNK_CHARS": str(chunk_chars),
+        "TARGET_MIN_CHUNK_CHARS": str(target_min),
+        "MAX_CHUNKS": str(chunk_count),
+        "MAX_TOTAL_CHARS": str(chunk_chars * chunk_count),
+        "DRAFT_LENGTH": str(draft_length),
+        "TWO_CHUNK_TOTAL": str(two_total),
+        "THREE_CHUNK_MIN": str(target_min * 3),
+        "THREE_CHUNK_TOTAL": str(three_total),
+        "MULTI_CHUNK_EXAMPLE_START": "",
+        "MULTI_CHUNK_EXAMPLE_END": "",
+    }
+    for name, value in replacements.items():
+        prompt = prompt.replace(f"{{{{{name}}}}}", value)
+    if unresolved := re.findall(r"\{\{[A-Z_]+\}\}", prompt):
+        raise ValueError(f"Unresolved SpeechParts prompt placeholders: {unresolved}")
+    return prompt
+
+
 class SpeechPartsGenerator:
     def __init__(
         self,
@@ -76,39 +145,7 @@ class SpeechPartsGenerator:
         self._llm_client = llm_client
         self._max_chunk_chars = max_chunk_chars
         self._max_chunks = max_chunks
-        length_plan = ""
-        chunk_limits = []
-        if max_chunk_chars is not None:
-            length_plan = (
-                "핵심 정보와 이를 이해하는 데 필요한 맥락을 선별한 뒤, "
-                f"발화 표기를 적용한 전체 ttsText 기준으로 {max_chunk_chars}자의 배수에 가까운 "
-                "목표 분량을 정합니다. 여러 청크가 필요하면 각각 설정 길이에 가깝게 구성합니다."
-            )
-            if max_chunk_chars >= 5 and (max_chunks is None or max_chunks >= 3):
-                two_chunks = max_chunk_chars * 2
-                three_chunks = max_chunk_chars * 3
-                draft_length = two_chunks + max_chunk_chars // 5
-                length_plan += (
-                    f"\n\n초안이 {draft_length}자라면 의미를 유지하며 표현을 압축해 "
-                    f"{two_chunks}자 안팎의 두 청크로 구성할 수 있는지 확인합니다. "
-                    f"필수 내용과 맥락에 세 청크가 필요하다면 전체를 {three_chunks}자에 가까운 "
-                    "분량으로 계획하되, 원문에 있는 전달 가치가 높은 정보만 사용합니다."
-                )
-            chunk_limits.extend(
-                [
-                    f"- 각 ttsText는 공백과 문장부호를 포함해 {max_chunk_chars}자 이하여야 합니다.",
-                    "- 이어지는 내용을 상한에 들어가는 만큼 같은 청크에 묶고, 다음 부분을 넣으면 상한을 넘는 위치의 문장 또는 의미 경계에서 분리합니다.",
-                ]
-            )
-        if max_chunks is not None:
-            chunk_limits.append(f"- speechParts는 최대 {max_chunks}개입니다.")
-        if max_chunk_chars is not None and max_chunks is not None:
-            chunk_limits.append(
-                f"- 모든 ttsText의 합산 길이는 최대 {max_chunk_chars * max_chunks}자입니다."
-            )
-        self._prompt = SYSTEM_PROMPT.replace(
-            "{{SUMMARY_LENGTH_POLICY}}", length_plan
-        ).replace("{{CHUNK_LIMITS}}", "\n".join(chunk_limits))
+        self._prompt = render_speech_parts_prompt(max_chunk_chars, max_chunks)
 
     async def generate(
         self, message: MessageContext, *, execution_id: str | None = None

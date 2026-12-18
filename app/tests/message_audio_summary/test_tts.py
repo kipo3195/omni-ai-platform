@@ -375,7 +375,7 @@ def test_qwen_sends_text_only_and_logs_provider_timing(
         assert f"provider_{metric}={float(value):.6f}" in caplog.text
     assert "provider=QWEN" in caplog.text
     assert "wav_seconds=0.100" in caplog.text
-    assert "95자 이하" in llm.requests[0].messages[0].content
+    assert "최대 ttsText 길이 | 95자" in llm.requests[0].messages[0].content
 
 
 def test_slow_script_callback_does_not_delay_synthesis(upstream, tmp_path):

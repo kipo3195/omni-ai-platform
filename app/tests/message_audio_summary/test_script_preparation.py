@@ -445,7 +445,7 @@ def test_generator_enforces_configured_tts_chunk_length():
         asyncio.run(
             SpeechPartsGenerator(llm, max_chunk_chars=limit - 1).generate(message)
         )
-    assert f"{limit - 1}자 이하" in llm.requests[0].messages[0].content
+    assert f"최대 {limit - 1}자" in llm.requests[0].messages[0].content
 
 
 def test_generator_enforces_configured_tts_chunk_count():
@@ -455,6 +455,7 @@ def test_generator_enforces_configured_tts_chunk_count():
     with pytest.raises(ValueError, match="configured TTS chunk count"):
         asyncio.run(SpeechPartsGenerator(llm, max_chunks=1).generate(message))
     assert "최대 1개" in llm.requests[0].messages[0].content
+    assert "{{" not in llm.requests[0].messages[0].content
 
 
 @pytest.mark.parametrize("limit,draft,two,three", [(100, 220, 200, 300), (80, 176, 160, 240)])
@@ -470,12 +471,14 @@ def test_generator_plans_total_spoken_length_in_chunk_units(limit, draft, two, t
     assert f"초안이 {draft}자라면" in prompt
     assert f"{two}자 안팎의 두 청크" in prompt
     assert f"전체를 {three}자에 가까운 분량" in prompt
-    assert f"각 ttsText는 공백과 문장부호를 포함해 {limit}자 이하" in prompt
+    assert f"최대 ttsText 길이 | {limit}자" in prompt
     assert "최대 5개" in prompt
-    assert f"모든 ttsText의 합산 길이는 최대 {5 * limit}자" in prompt
+    assert f"전체 ttsText 최대 길이 | {5 * limit}자" in prompt
     assert "## 1.4 발언 및 인용문" in prompt
     assert "## 2.4 숫자 및 단위" in prompt
     assert "청크당 권장 최대 길이는 ttsText 기준 120자" not in prompt
+    assert "{{" not in prompt
+    assert "전체 길이가 294자인 경우" not in prompt
 
 
 def test_generator_packs_adjacent_short_chunks_before_validating_count(caplog):
